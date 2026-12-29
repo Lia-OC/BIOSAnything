@@ -1133,6 +1133,35 @@ public sealed class UefiSetupModel : ISetupModel
         return applied;
     }
 
+    /// <summary>Read-only snapshot of the loaded Setup HII blob (IFR opcode stream + embedded PE32/data).</summary>
+    public byte[] GetSetupBlobSnapshot() => (byte[])_setupDoc.Work.Clone();
+
+    /// <summary>
+    /// Raw same-size byte overwrite inside the Setup HII blob (IFR condition operand, PE32 immediate, ...).
+    /// Recorded as a pending edit exactly like the typed setters so <see cref="BuildPatchPlan"/> rewrites the blob.
+    /// </summary>
+    public bool ApplySetupBlobRawEdit(int offset, byte[] newBytes, string description)
+    {
+        if (newBytes == null || newBytes.Length == 0) return false;
+        if (offset < 0 || offset + newBytes.Length > _setupDoc.Work.Length) return false;
+        if (_setupDoc.Work.AsSpan(offset, newBytes.Length).SequenceEqual(newBytes)) return false;
+        if (!_setupDoc.Apply(offset, newBytes, description)) return false;
+        _pendingEdits.Add(new SetupEdit
+        {
+            TargetId = "SetupBlob",
+            PropertyName = "Raw",
+            OldValue = Convert.ToHexString(_setupDoc.Edits[^1].Previous),
+            NewValue = Convert.ToHexString(newBytes),
+            Description = description,
+        });
+        _undoStack.Push(() =>
+        {
+            _setupDoc.Undo();
+            if (_pendingEdits.Count > 0) _pendingEdits.RemoveAt(_pendingEdits.Count - 1);
+        });
+        return true;
+    }
+
     public bool SetMenuEntryFormId(SetupMenuEntry entry, ushort newFormId, out string message)
     {
         if (!entry.CanWriteFormId)

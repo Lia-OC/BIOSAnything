@@ -97,6 +97,7 @@ public static class UefiEngineBootstrap
         ..RecipeRegistryMemOc.Recipes(),
         ..RecipeRegistryClevoZen3.Recipes(),
         ..RecipeRegistryZhMods.Recipes(),
+        ..RecipeRegistryAsrockBclk.Recipes(),
     ];
 
     public static IImageSlotEngine CreateImageSlotEngine(CodecRegistry? codecs = null) =>

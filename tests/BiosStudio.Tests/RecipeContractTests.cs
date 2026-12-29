@@ -330,6 +330,7 @@ public sealed class RecipeContractTests
         "x79",                                // X79 (LGA2011) wave + ME alt-disable strap
         "clevo",                              // Clevo NH5xAx Zen 3 hybrid audit
         "xeon",                               // Xeon E5 v3 turbo-unlock (0x306F2 microcode) recipe
+        "z490",                               // ASRock Z490 BCLK unlock (BCLK IFR conditions + 150 MHz clamp + FSP-M UPD bits)
         "igpu", "gigabyte",                  // Intel iGPU DVMT / Gigabyte $BDR (vendor-owned code paths)
     };
 
