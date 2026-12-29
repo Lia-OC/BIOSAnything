@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>BiosStudio.Cli</RootNamespace>
+    <AssemblyName>BIOSAnythingCli</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\BiosStudio.Core\BiosStudio.Core.csproj" />
+    <ProjectReference Include="..\BiosStudio.Codecs\BiosStudio.Codecs.csproj" />
+    <ProjectReference Include="..\BiosStudio.Engines.Uefi\BiosStudio.Engines.Uefi.csproj" />
+    <ProjectReference Include="..\BiosStudio.Engines.Legacy\BiosStudio.Engines.Legacy.csproj" />
+  </ItemGroup>
+
+</Project>

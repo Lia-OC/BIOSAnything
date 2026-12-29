@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>BiosStudio.Tests</RootNamespace>
+    <AssemblyName>BiosStudio.Tests</AssemblyName>
+    <NoWarn>$(NoWarn);WFO5001;WFO1000</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\BiosStudio.Core\BiosStudio.Core.csproj" />
+    <ProjectReference Include="..\..\src\BiosStudio.Codecs\BiosStudio.Codecs.csproj" />
+    <ProjectReference Include="..\..\src\BiosStudio.Engines.Uefi\BiosStudio.Engines.Uefi.csproj" />
+    <ProjectReference Include="..\..\src\BiosStudio.Engines.Legacy\BiosStudio.Engines.Legacy.csproj" />
+    <ProjectReference Include="..\..\src\BiosStudio.Cli\BiosStudio.Cli.csproj" />
+    <ProjectReference Include="..\..\src\BiosStudio.App\BiosStudio.App.csproj" />
+  </ItemGroup>
+
+</Project>

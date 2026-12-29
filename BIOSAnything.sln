@@ -1,0 +1,70 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.12.35506.116
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", "{A1B2C3D4-0001-4000-8000-000000000001}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{A1B2C3D4-0002-4000-8000-000000000002}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "BiosStudio.Core", "src\BiosStudio.Core\BiosStudio.Core.csproj", "{B1050001-1111-4000-8000-000000000001}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "BiosStudio.Codecs", "src\BiosStudio.Codecs\BiosStudio.Codecs.csproj", "{B1050002-1111-4000-8000-000000000002}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "BiosStudio.Engines.Uefi", "src\BiosStudio.Engines.Uefi\BiosStudio.Engines.Uefi.csproj", "{B1050003-1111-4000-8000-000000000003}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "BiosStudio.Engines.Legacy", "src\BiosStudio.Engines.Legacy\BiosStudio.Engines.Legacy.csproj", "{B1050004-1111-4000-8000-000000000004}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "BiosStudio.Cli", "src\BiosStudio.Cli\BiosStudio.Cli.csproj", "{B1050005-1111-4000-8000-000000000005}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "BiosStudio.App", "src\BiosStudio.App\BiosStudio.App.csproj", "{B1050006-1111-4000-8000-000000000006}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "BiosStudio.Tests", "tests\BiosStudio.Tests\BiosStudio.Tests.csproj", "{B1050007-1111-4000-8000-000000000007}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{B1050001-1111-4000-8000-000000000001}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B1050001-1111-4000-8000-000000000001}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B1050001-1111-4000-8000-000000000001}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B1050001-1111-4000-8000-000000000001}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B1050002-1111-4000-8000-000000000002}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B1050002-1111-4000-8000-000000000002}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B1050002-1111-4000-8000-000000000002}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B1050002-1111-4000-8000-000000000002}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B1050003-1111-4000-8000-000000000003}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B1050003-1111-4000-8000-000000000003}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B1050003-1111-4000-8000-000000000003}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B1050003-1111-4000-8000-000000000003}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B1050004-1111-4000-8000-000000000004}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B1050004-1111-4000-8000-000000000004}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B1050004-1111-4000-8000-000000000004}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B1050004-1111-4000-8000-000000000004}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B1050005-1111-4000-8000-000000000005}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B1050005-1111-4000-8000-000000000005}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B1050005-1111-4000-8000-000000000005}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B1050005-1111-4000-8000-000000000005}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B1050006-1111-4000-8000-000000000006}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B1050006-1111-4000-8000-000000000006}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B1050006-1111-4000-8000-000000000006}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B1050006-1111-4000-8000-000000000006}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B1050007-1111-4000-8000-000000000007}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B1050007-1111-4000-8000-000000000007}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B1050007-1111-4000-8000-000000000007}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B1050007-1111-4000-8000-000000000007}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{B1050001-1111-4000-8000-000000000001} = {A1B2C3D4-0001-4000-8000-000000000001}
+		{B1050002-1111-4000-8000-000000000002} = {A1B2C3D4-0001-4000-8000-000000000001}
+		{B1050003-1111-4000-8000-000000000003} = {A1B2C3D4-0001-4000-8000-000000000001}
+		{B1050004-1111-4000-8000-000000000004} = {A1B2C3D4-0001-4000-8000-000000000001}
+		{B1050005-1111-4000-8000-000000000005} = {A1B2C3D4-0001-4000-8000-000000000001}
+		{B1050006-1111-4000-8000-000000000006} = {A1B2C3D4-0001-4000-8000-000000000001}
+		{B1050007-1111-4000-8000-000000000007} = {A1B2C3D4-0002-4000-8000-000000000002}
+	EndGlobalSection
+EndGlobal

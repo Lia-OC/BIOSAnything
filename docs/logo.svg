@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#19C8FF"/>
+      <stop offset="0.45" stop-color="#3B82F6"/>
+      <stop offset="0.75" stop-color="#634BFF"/>
+      <stop offset="1" stop-color="#A855F7"/>
+    </linearGradient>
+    <linearGradient id="spark" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#C9F1FF"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="1024" height="1024" rx="232" fill="url(#bg)"/>
+  <rect x="18" y="18" width="988" height="988" rx="216" fill="none" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="10"/>
+  <g fill="#FFFFFF">
+    <rect x="437" y="269" width="74" height="144" rx="34"/>
+    <rect x="513" y="269" width="74" height="144" rx="34"/>
+    <rect x="337" y="269" width="74" height="144" rx="34"/>
+    <rect x="613" y="269" width="74" height="144" rx="34"/>
+    <rect x="437" y="611" width="74" height="144" rx="34"/>
+    <rect x="513" y="611" width="74" height="144" rx="34"/>
+    <rect x="337" y="611" width="74" height="144" rx="34"/>
+    <rect x="613" y="611" width="74" height="144" rx="34"/>
+    <rect x="269" y="437" width="144" height="74" rx="34"/>
+    <rect x="269" y="513" width="144" height="74" rx="34"/>
+    <rect x="269" y="337" width="144" height="74" rx="34"/>
+    <rect x="269" y="613" width="144" height="74" rx="34"/>
+    <rect x="611" y="437" width="144" height="74" rx="34"/>
+    <rect x="611" y="513" width="144" height="74" rx="34"/>
+    <rect x="611" y="337" width="144" height="74" rx="34"/>
+    <rect x="611" y="613" width="144" height="74" rx="34"/>
+  </g>
+  <rect x="277" y="277" width="470" height="470" rx="96" fill="#0B1120" fill-opacity="0.95" stroke="#FFFFFF" stroke-width="30"/>
+  <rect x="339" y="339" width="346" height="346" rx="54" fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="10"/>
+  <path d="M512 348 L538 486 L676 512 L538 538 L512 676 L486 538 L348 512 L486 486 Z" fill="#FFFFFF"/>
+  <path d="M512 348 L538 486 L676 512 L538 538 L512 676 L486 538 L348 512 L486 486 Z" fill="url(#spark)" fill-opacity="0.85"/>
+</svg>

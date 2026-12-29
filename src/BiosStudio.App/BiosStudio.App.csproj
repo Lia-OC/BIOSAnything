@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <NoWarn>$(NoWarn);WFO5001;WFO1000</NoWarn>
+    <AssemblyName>BIOSAnything</AssemblyName>
+    <RootNamespace>BiosStudio.App</RootNamespace>
+    <ApplicationIcon>..\..\app.ico</ApplicationIcon>
+    <Product>BIOSAnything</Product>
+    <AssemblyTitle>BIOSAnything — Universal BIOS Editor</AssemblyTitle>
+    <Company>BIOSAnything</Company>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\BiosStudio.Core\BiosStudio.Core.csproj" />
+    <ProjectReference Include="..\BiosStudio.Codecs\BiosStudio.Codecs.csproj" />
+    <ProjectReference Include="..\BiosStudio.Engines.Uefi\BiosStudio.Engines.Uefi.csproj" />
+    <ProjectReference Include="..\BiosStudio.Engines.Legacy\BiosStudio.Engines.Legacy.csproj" />
+    <ProjectReference Include="..\BiosStudio.Cli\BiosStudio.Cli.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\..\app.ico" LogicalName="app.ico" />
+    <EmbeddedResource Include="..\..\brand.png" LogicalName="brand.png" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\..\native\lzma7zenc\lzma7zenc.dll" Link="lzma7zenc.dll" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\LICENSE.txt" Link="readme\LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\THIRD-PARTY-NOTICES.txt" Link="readme\THIRD-PARTY-NOTICES.txt" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

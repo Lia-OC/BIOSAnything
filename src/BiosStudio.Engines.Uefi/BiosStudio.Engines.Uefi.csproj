@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>BiosStudio.Engines.Uefi</RootNamespace>
+    <AssemblyName>BiosStudio.Engines.Uefi</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\BiosStudio.Core\BiosStudio.Core.csproj" />
+    <ProjectReference Include="..\BiosStudio.Codecs\BiosStudio.Codecs.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="BiosStudio.Tests" />
+  </ItemGroup>
+
+</Project>

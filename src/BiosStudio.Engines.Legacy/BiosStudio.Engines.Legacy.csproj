@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>BiosStudio.Engines.Legacy</RootNamespace>
+    <AssemblyName>BiosStudio.Engines.Legacy</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\BiosStudio.Core\BiosStudio.Core.csproj" />
+    <ProjectReference Include="..\BiosStudio.Codecs\BiosStudio.Codecs.csproj" />
+  </ItemGroup>
+
+</Project>
