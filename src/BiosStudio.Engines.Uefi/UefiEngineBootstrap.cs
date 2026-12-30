@@ -98,6 +98,8 @@ public static class UefiEngineBootstrap
         ..RecipeRegistryClevoZen3.Recipes(),
         ..RecipeRegistryZhMods.Recipes(),
         ..RecipeRegistryAsrockBclk.Recipes(),
+        ..RecipeRegistrySpdWrite.Recipes(),
+        ..RecipeRegistryLanOprom.Recipes(),
     ];
 
     public static IImageSlotEngine CreateImageSlotEngine(CodecRegistry? codecs = null) =>
