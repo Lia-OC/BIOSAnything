@@ -353,7 +353,12 @@ public static class LegacyLogoCodec
         int width = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(18, 4));
         int rawHeight = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(22, 4));
         bool topDown = rawHeight < 0;
-        int height = Math.Abs(rawHeight);
+        // Math.Abs(int.MinValue) throws OverflowException; widen before negating so a crafted
+        // biHeight of 0x80000000 is rejected by the range check instead of escaping the decoder.
+        long heightL = Math.Abs((long)rawHeight);
+        if (heightL <= 0 || heightL > 8192)
+            return false;
+        int height = (int)heightL;
         ushort planes = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(26, 2));
         ushort bpp = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(28, 2));
         uint compression = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(30, 4));

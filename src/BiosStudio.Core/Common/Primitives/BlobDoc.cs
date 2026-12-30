@@ -13,6 +13,9 @@ public sealed class BlobEdit
 
 /// <summary>
 /// Copy-on-write, same-size patchable byte buffer with undo history (used for SetupData, AMITSE, NVRAM, Legacy modules).
+/// Every <see cref="Apply"/> and <see cref="Undo"/> publishes a NEW array as <see cref="Work"/> instead of mutating the
+/// previously published one, so a reference read from another thread (e.g. a snapshot clone or a concurrent reader) is
+/// always a complete, single-point-in-time state — never a mix of pre- and post-edit bytes.
 /// </summary>
 public sealed class BlobDoc
 {
@@ -37,19 +40,23 @@ public sealed class BlobDoc
 
     public bool Apply(int offset, ReadOnlySpan<byte> newBytes, string description)
     {
-        if (offset < 0 || newBytes.Length == 0 || offset + newBytes.Length > Work.Length)
+        // Subtract instead of adding so a large offset/length cannot wrap int and slip past the guard (QC E3).
+        int len = newBytes.Length;
+        var work = Work;
+        if (offset < 0 || len == 0 || len > work.Length || offset > work.Length - len)
             return false;
 
-        if (Work.AsSpan(offset, newBytes.Length).SequenceEqual(newBytes))
+        if (work.AsSpan(offset, len).SequenceEqual(newBytes))
             return false;
 
-        if (ReferenceEquals(Work, Original))
-            Work = (byte[])Original.Clone();
-
-        var prev = new byte[newBytes.Length];
-        Buffer.BlockCopy(Work, offset, prev, 0, newBytes.Length);
+        var prev = new byte[len];
+        Buffer.BlockCopy(work, offset, prev, 0, len);
         var next = newBytes.ToArray();
-        Buffer.BlockCopy(next, 0, Work, offset, next.Length);
+
+        // Copy-on-write: never mutate a published Work array; publish a fresh copy instead.
+        var nextWork = (byte[])work.Clone();
+        Buffer.BlockCopy(next, 0, nextWork, offset, next.Length);
+        Work = nextWork;
 
         _edits.Add(new BlobEdit
         {
@@ -66,7 +73,10 @@ public sealed class BlobDoc
         if (_edits.Count == 0) return false;
         var last = _edits[^1];
         _edits.RemoveAt(_edits.Count - 1);
-        Buffer.BlockCopy(last.Previous, 0, Work, last.Offset, last.Previous.Length);
+
+        var nextWork = (byte[])Work.Clone();
+        Buffer.BlockCopy(last.Previous, 0, nextWork, last.Offset, last.Previous.Length);
+        Work = nextWork;
         return true;
     }
 

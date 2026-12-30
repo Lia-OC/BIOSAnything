@@ -118,10 +118,16 @@ public sealed class CliTests
             Assert.Equal(0, tCode);
             Assert.Contains("CLI11-22222-33333-44444-55555", tOut);
 
-            // 5. verify (raw vs unlocked -> clean, 0 protected ranges touched)
+            // 5. verify: the unlocked copy differs inside the Intel Flash Descriptor header — a hard-block
+            //    write-guard zone — so the zone-aware Protected Range Safety check must flag it (QC fix 2026-12-30 F20).
+            //    An identical pair still verifies clean.
+            var (vSameCode, vSameOut, _) = InvokeCli("verify", rawPath, rawPath);
+            Assert.Equal(0, vSameCode);
+            Assert.Contains("[PASS] Protected Range Safety", vSameOut);
             var (vCode, vOut, _) = InvokeCli("verify", rawPath, unlockedPath);
-            Assert.Equal(0, vCode);
-            Assert.Contains("[PASS] Protected Range Safety", vOut);
+            Assert.Equal(2, vCode);
+            Assert.Contains("[FAIL] Protected Range Safety", vOut);
+            Assert.Contains("Intel Flash Descriptor header", vOut);
 
             // 6. Legacy v1 --walk compat
             var (wCode, wOut, _) = InvokeCli("--walk", rawPath);

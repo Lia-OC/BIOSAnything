@@ -47,6 +47,8 @@ public sealed class AmiLegacySetupModel : ISetupModel
         public int OptimalOffset { get; init; }
         public int FailsafeOffset { get; init; }
         public bool IsRealEnumItem { get; init; }
+        /// <summary>True for BOTH real 0x1B descriptor shapes (inline enum + choice/numeric) decoded by ParseRealCore8SetupItems.</summary>
+        public bool IsRealRecord { get; init; }
     }
 
     public AmiLegacySetupModel(FirmwareFamily family, byte[] module1B, byte[]? module21, string sourceDesc)
@@ -77,7 +79,8 @@ public sealed class AmiLegacySetupModel : ISetupModel
     public int NumericRecordCount => _records.Count(r => r.RecordKind != Ami8SetupRecordKind.Enum);
 
     public bool CanEditDefaults => _allQuestions.Any(q => q.EngineTag is QuestionBinaryBinding b && b.OptimalOffset >= 0);
-    public bool CanToggleVisibility => _allQuestions.Any(q => q.EngineTag is QuestionBinaryBinding b && b.FlagsOffset >= 0);
+    public bool CanToggleVisibility => _allQuestions.Any(q =>
+        q.EngineTag is QuestionBinaryBinding b && b.FlagsOffset >= 0 && !(b.IsRealRecord && !b.IsRealEnumItem));
     public bool CanRenameStrings => _strings.Count > 0 && _buffer21 != null;
     public bool SupportsDualSyncDefaults => false;
 
@@ -233,18 +236,24 @@ public sealed class AmiLegacySetupModel : ISetupModel
             return true;
         }
 
+        if (b.IsRealRecord)
+        {
+            // QC F7: real AMIBIOS8 choice/numeric 0x1B descriptors (cfg high nibble 0xC0 = record class) carry no
+            // access tier and no visibility flag. Applying the synthetic AMIS bit layout wrote 0xC1 -> 0xC7 (outside
+            // the documented 0xC0..0xC5 class range) and reported success with no effect on reload.
+            byte cfgNow = _buffer1B[b.FlagsOffset];
+            message = $"AMIBIOS8 Module 0x1B choice/numeric record '{question.Name}' carries no access tier or visibility " +
+                      $"flag (cfg 0x{cfgNow:X2}: high nibble 0xC0 is the record class; only the SLAB menu tree controls " +
+                      "visibility). Refusing to edit it.";
+            return false;
+        }
+
         SetupAccessLevel oldLevel = question.AccessLevel;
         SetupVisibility oldVis = question.Visibility;
         byte oldFlags = _buffer1B[b.FlagsOffset];
 
         byte newFlags;
         bool show = level != SetupAccessLevel.Hidden;
-        if (b.IsRealEnumItem)
-        {
-            // Real AMIBIOS8 Cfg byte: Bit 7 (0x80) = Hidden/Suppressed
-            newFlags = show ? (byte)(oldFlags & ~0x80) : (byte)(oldFlags | 0x80);
-        }
-        else
         {
             byte accessBits = level switch
             {
@@ -382,6 +391,22 @@ public sealed class AmiLegacySetupModel : ISetupModel
         return (byte)((cfg & 0xFC) | tier);
     }
 
+    /// <summary>
+    /// QC F8: true when <paramref name="cfg"/> keeps a decoded AMIBIOS8 Module 0x1B record inside the documented shape
+    /// the parser accepts (inline enum: bit 7 set + low nibble 1..3; choice/numeric: 0xC0..0xC5). Other bit-7-set
+    /// bytes (0x8F, 0x81 on a choice/numeric record, …) make the record disappear from Setup on reload.
+    /// </summary>
+    public static bool IsCfgValidForRecord(Ami8SetupRecordKind kind, byte cfg) =>
+        kind == Ami8SetupRecordKind.Enum
+            ? (cfg & 0x80) != 0 && (cfg & 0x0F) is >= 1 and <= 3
+            : (cfg & 0xF0) == 0xC0 && (cfg & 0x0F) <= 0x05;
+
+    /// <summary>Human-readable cfg shape requirement for a decoded 0x1B record kind.</summary>
+    public static string DescribeCfgShapeRequirement(Ami8SetupRecordKind kind) =>
+        kind == Ami8SetupRecordKind.Enum
+            ? "inline-enum records need cfg 0x81/0x82/0x83 (bit 7 set, low nibble 1..3)"
+            : "choice/numeric records need cfg 0xC0..0xC5 (high nibble 0xC, low nibble 0..5)";
+
     public Ami8SetupRecord? FindRecord(string questionId) =>
         _records.FirstOrDefault(r => string.Equals(r.QuestionId, questionId, StringComparison.OrdinalIgnoreCase));
 
@@ -408,6 +433,13 @@ public sealed class AmiLegacySetupModel : ISetupModel
         {
             message = $"Refusing to clear cfg bit 7 on AMIBIOS8 0x1B record '{record.Prompt}' (0x{oldCfg:X2} -> 0x{newCfg:X2}): " +
                       "bit 7 is the always-set 'present in Setup' flag on every decoded record, not a hide bit.";
+            return false;
+        }
+        if (!IsCfgValidForRecord(record.RecordKind, newCfg))
+        {
+            string kind = record.RecordKind == Ami8SetupRecordKind.Enum ? "inline-enum" : "choice/numeric";
+            message = $"Refusing cfg 0x{newCfg:X2} for AMIBIOS8 0x1B {kind} record '{record.Prompt}' " +
+                      $"(0x{oldCfg:X2} -> 0x{newCfg:X2}): {DescribeCfgShapeRequirement(record.RecordKind)}.";
             return false;
         }
 
@@ -750,6 +782,7 @@ public sealed class AmiLegacySetupModel : ISetupModel
                                 OptimalOffset = -1,
                                 FailsafeOffset = -1,
                                 IsRealEnumItem = true,
+                                IsRealRecord = true,
                             },
                         };
                         for (int k = 0; k < nopts; k++)
@@ -815,6 +848,7 @@ public sealed class AmiLegacySetupModel : ISetupModel
                             FlagsOffset = pos + 5,
                             OptimalOffset = -1,
                             FailsafeOffset = -1,
+                            IsRealRecord = true,
                         },
                     };
                     defaultForm.Questions.Add(q);

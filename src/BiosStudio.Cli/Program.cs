@@ -16,7 +16,7 @@ public static class CliDispatcher
         if (opts.OptionErrors.Count > 0)
         {
             if (opts.Json)
-                CliRuntime.WriteJson(new { Success = false, Error = string.Join(" ", opts.OptionErrors), OptionErrors = opts.OptionErrors });
+                CliRuntime.WriteJson(new { Success = false, Error = string.Join(" ", opts.OptionErrors), ExitCode = 2, OptionErrors = opts.OptionErrors });
             else
             {
                 foreach (var err in opts.OptionErrors)
@@ -88,7 +88,7 @@ public static class CliDispatcher
         catch (Exception ex)
         {
             if (opts.Json)
-                CliRuntime.WriteJson(new { Success = false, Error = ex.Message, ExceptionType = ex.GetType().Name });
+                CliRuntime.WriteJson(new { Success = false, Error = ex.Message, ExitCode = 1, ExceptionType = ex.GetType().Name });
             else
             {
                 Console.Error.WriteLine($"Error: {ex.Message}");

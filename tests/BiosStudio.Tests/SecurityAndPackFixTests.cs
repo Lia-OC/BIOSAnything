@@ -335,15 +335,16 @@ public sealed class SecurityAndPackFixTests
         int fitOff = 0x38000;
         BinaryCursor.WriteU32LE(rom, romSize - 0x40, ToPhys(fitOff));
 
+        // FIT Size fields are in 16-byte paragraphs, so the probed span is sizeField * 16 bytes.
         if (kmUnexpected)
         {
-            for (int i = 0; i < kmSize; i++) rom[kmOff + i] = kmFill;
-            for (int i = 0; i < bpmSize; i++) rom[bpmOff + i] = bpmFill;
+            for (int i = 0; i < kmSize * 16; i++) rom[kmOff + i] = kmFill;
+            for (int i = 0; i < bpmSize * 16; i++) rom[bpmOff + i] = bpmFill;
         }
         else
         {
-            if (kmFill != 0xFF) rom.AsSpan(kmOff, Math.Max(kmSize, 16)).Fill(kmFill);
-            if (bpmFill != 0xFF) rom.AsSpan(bpmOff, Math.Max(bpmSize, 16)).Fill(bpmFill);
+            if (kmFill != 0xFF) rom.AsSpan(kmOff, Math.Max(kmSize * 16, 16)).Fill(kmFill);
+            if (bpmFill != 0xFF) rom.AsSpan(bpmOff, Math.Max(bpmSize * 16, 16)).Fill(bpmFill);
         }
 
         Encoding.ASCII.GetBytes("_FIT_   ").CopyTo(rom, fitOff);

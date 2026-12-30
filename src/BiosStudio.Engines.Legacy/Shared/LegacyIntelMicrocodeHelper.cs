@@ -51,7 +51,7 @@ public static class LegacyIntelMicrocodeHelper
         out MicrocodeEntry? entry)
     {
         entry = null;
-        if (offset < 0 || offset + HeaderSize > buffer.Length) return false;
+        if (offset < 0 || (long)offset + HeaderSize > buffer.Length) return false;
 
         uint hdrVer = BinaryPrimitives.ReadUInt32LittleEndian(buffer.Slice(offset + 0x00, 4));
         if (hdrVer != 1u) return false;
@@ -68,12 +68,16 @@ public static class LegacyIntelMicrocodeHelper
         if (procSig == 0 || procSig == 0xFFFFFFFFu) return false;
         if (!TryDecodeBcdDate(dateBcd, out int year, out int month, out int day)) return false;
 
+        // QC F6: a corrupt 32-bit header size (e.g. 0x7FFFFC00) must be rejected before narrowing to int — the old
+        // arithmetic overflowed (offset + effTotal / effData + HeaderSize) and then threw in buffer.Slice.
+        if (dataSize > int.MaxValue || totalSize > int.MaxValue) return false;
+
         int effData = dataSize == 0 ? DefaultDataSize : (int)dataSize;
         int effTotal = totalSize == 0 ? DefaultTotalSize : (int)totalSize;
 
-        if (effTotal < HeaderSize || effData < 0 || effData + HeaderSize > effTotal) return false;
+        if (effTotal < HeaderSize || effData < 0 || (long)effData + HeaderSize > effTotal) return false;
         if ((effTotal & 3) != 0 || (effTotal % 1024) != 0) return false;
-        if (offset + effTotal > buffer.Length) return false;
+        if ((long)offset + effTotal > buffer.Length) return false;
 
         var slice = buffer.Slice(offset, effTotal);
         if (!Checksums.VerifySum32LE(slice)) return false;
@@ -81,11 +85,12 @@ public static class LegacyIntelMicrocodeHelper
         // Parse optional Extended Signature Table
         var covered = new List<uint> { procSig };
         bool hasExt = false;
-        int extStart = HeaderSize + effData;
-        if (effTotal - extStart >= 20)
+        long extStartLong = (long)HeaderSize + effData;
+        if (effTotal - extStartLong >= 20)
         {
+            int extStart = (int)extStartLong;
             uint extCount = BinaryPrimitives.ReadUInt32LittleEndian(slice.Slice(extStart, 4));
-            if (extCount > 0 && extCount <= 64 && extStart + 20 + (int)extCount * 12 <= effTotal)
+            if (extCount > 0 && extCount <= 64 && extStartLong + 20 + (long)extCount * 12 <= effTotal)
             {
                 hasExt = true;
                 for (int i = 0; i < (int)extCount; i++)
@@ -252,9 +257,21 @@ public static class LegacyIntelMicrocodeHelper
     /// </summary>
     public static byte[] ApplySwapsToBank(ReadOnlySpan<byte> originalBank, IReadOnlyList<MicrocodeEntry> targetEntries, MicrocodePlan plan)
     {
-        var swapByOffset = plan.Actions
-            .Where(a => a.Decision == MicrocodeMatchDecision.Swap && a.Target != null && a.Replacement != null)
-            .ToDictionary(a => a.Target!.BlobOffset, a => a.Replacement!);
+        // QC F2: BlobOffset is bank-relative, so a multi-bank plan (e.g. two Phoenix UPDATE*.ROM modules, or an Award
+        // 0x4001 + *ALIN16* pair) carries several Swap actions at the same BlobOffset. Restrict the swap map to the
+        // actions whose target belongs to THIS bank (same container tag + bank-relative offset); keying the whole plan
+        // by BlobOffset threw "An item with the same key has already been added" and matched the wrong bank's entry.
+        var bankTargetKeys = new HashSet<(object? Tag, int Offset)>();
+        foreach (var t in targetEntries)
+            bankTargetKeys.Add((t.EngineTag, t.BlobOffset));
+
+        var swapByOffset = new Dictionary<int, MicrocodeEntry>();
+        foreach (var a in plan.Actions)
+        {
+            if (a.Decision != MicrocodeMatchDecision.Swap || a.Target == null || a.Replacement == null) continue;
+            if (!bankTargetKeys.Contains((a.Target.EngineTag, a.Target.BlobOffset))) continue;
+            swapByOffset[a.Target.BlobOffset] = a.Replacement;
+        }
 
         if (swapByOffset.Count == 0)
             return originalBank.ToArray();
@@ -262,36 +279,43 @@ public static class LegacyIntelMicrocodeHelper
         // Check if every swap fits in-place (exact same size)
         bool allSameSize = swapByOffset.All(kv =>
         {
-            var t = targetEntries.First(e => e.BlobOffset == kv.Key);
-            return kv.Value.RawBytes.Length == t.TotalSize;
+            var t = targetEntries.FirstOrDefault(e => e.BlobOffset == kv.Key);
+            return t != null && kv.Value.RawBytes.Length == t.TotalSize;
         });
 
         if (allSameSize)
         {
             var output = originalBank.ToArray();
             foreach (var (off, replacement) in swapByOffset)
+            {
+                if (off < 0 || off + replacement.RawBytes.Length > output.Length)
+                    throw new InvalidOperationException(
+                        $"Microcode swap at bank offset 0x{off:X} does not fit in the {output.Length}-byte microcode bank.");
                 replacement.RawBytes.CopyTo(output.AsSpan(off));
+            }
             return output;
         }
 
-        // Otherwise rebuild the microcode bank sequentially preserving prefix/suffix non-microcode metadata
-        int firstOff = targetEntries.Min(e => e.BlobOffset);
-        int lastEnd = targetEntries.Max(e => e.BlobOffset + e.TotalSize);
-
+        // QC F10: rebuild the microcode bank while preserving EVERY byte between and around the parsed entries. Real
+        // banks carry 1024-byte zero-filled slots between entries; the old rebuild wrote the entries back-to-back and
+        // silently dropped all inter-entry gap bytes (shrinking Module 0x11 and masking relocation decisions).
+        var ordered = targetEntries.OrderBy(e => e.BlobOffset).ToList();
         using var ms = new MemoryStream(originalBank.Length + 4096);
-        if (firstOff > 0)
-            ms.Write(originalBank.Slice(0, firstOff));
-
-        foreach (var t in targetEntries.OrderBy(e => e.BlobOffset))
+        int pos = 0;
+        foreach (var t in ordered)
         {
+            if (t.BlobOffset < pos) continue; // overlapping descriptor — keep the first
+            if (t.BlobOffset > pos)
+                ms.Write(originalBank.Slice(pos, t.BlobOffset - pos)); // prefix + inter-entry gap bytes verbatim
             if (swapByOffset.TryGetValue(t.BlobOffset, out var rep))
                 ms.Write(rep.RawBytes);
             else
                 ms.Write(t.RawBytes);
+            pos = t.BlobOffset + t.TotalSize;
         }
 
-        if (lastEnd < originalBank.Length)
-            ms.Write(originalBank.Slice(lastEnd));
+        if (pos < originalBank.Length)
+            ms.Write(originalBank.Slice(pos));
 
         return ms.ToArray();
     }

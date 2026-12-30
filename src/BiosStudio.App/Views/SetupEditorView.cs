@@ -1083,33 +1083,40 @@ public sealed class SetupEditorView : UserControl
     {
         if (_session?.Image.Setup is not { } setup || _currentQuestion is not { } q) return;
 
-        bool changed = false;
-        var messages = new List<string>();
-
-        foreach (var sup in q.Suppressions.Where(s => s.CanToggle))
+        // QC F2: Setup mutations share the session gate with recipe Preview/BuildPlan and dry-build plan
+        // compilation so a background reader can never see a half-applied edit.
+        var (changed, messages) = _session.RunExclusive(() =>
         {
-            if (setup.SetSuppressionActive(sup, !sup.Active, out string m))
-            {
-                changed = true;
-                messages.Add(m);
-            }
-        }
+            bool changed = false;
+            var messages = new List<string>();
 
-        if (!changed)
-        {
-            var nextLevel = q.AccessLevel == SetupAccessLevel.User
-                ? SetupAccessLevel.Hidden
-                : SetupAccessLevel.User;
-            if (setup.SetAccessLevel(q, nextLevel, out string m))
+            foreach (var sup in q.Suppressions.Where(s => s.CanToggle))
             {
-                changed = true;
-                messages.Add(m);
+                if (setup.SetSuppressionActive(sup, !sup.Active, out string m))
+                {
+                    changed = true;
+                    messages.Add(m);
+                }
             }
-            else
+
+            if (!changed)
             {
-                messages.Add(m);
+                var nextLevel = q.AccessLevel == SetupAccessLevel.User
+                    ? SetupAccessLevel.Hidden
+                    : SetupAccessLevel.User;
+                if (setup.SetAccessLevel(q, nextLevel, out string m))
+                {
+                    changed = true;
+                    messages.Add(m);
+                }
+                else
+                {
+                    messages.Add(m);
+                }
             }
-        }
+
+            return (changed, messages);
+        });
 
         string summary = string.Join(" | ", messages);
         StatusMessage?.Invoke(summary);
@@ -1126,7 +1133,12 @@ public sealed class SetupEditorView : UserControl
         if (_session?.Image.Setup is not { } setup || _currentQuestion is not { } q) return;
         if (_cmbAccess.SelectedItem is not SetupAccessLevel lv) return;
 
-        if (setup.SetAccessLevel(q, lv, out string msg))
+        var (ok, msg) = _session.RunExclusive(() =>
+        {
+            bool r = setup.SetAccessLevel(q, lv, out string m);
+            return (r, m);
+        });
+        if (ok)
         {
             _session.RecordSetupEditNotification(msg);
             PopulateQuestionsGrid();
@@ -1154,9 +1166,14 @@ public sealed class SetupEditorView : UserControl
             return;
         }
 
-        bool ok = isOptimal
-            ? setup.SetOptimalDefault(q, value, out string msg)
-            : setup.SetFailsafeDefault(q, value, out msg);
+        var (ok, msg) = _session.RunExclusive(() =>
+        {
+            string m;
+            bool r = isOptimal
+                ? setup.SetOptimalDefault(q, value, out m)
+                : setup.SetFailsafeDefault(q, value, out m);
+            return (r, m);
+        });
 
         StatusMessage?.Invoke(msg);
         if (ok)
@@ -1173,7 +1190,12 @@ public sealed class SetupEditorView : UserControl
         string newText = _txtRename.Text.Trim();
         if (newText.Length == 0) return;
 
-        if (setup.RenameString(q.PromptStringId, newText, out string msg))
+        var (ok, msg) = _session.RunExclusive(() =>
+        {
+            bool r = setup.RenameString(q.PromptStringId, newText, out string m);
+            return (r, m);
+        });
+        if (ok)
         {
             q.Name = newText;
             _session.RecordSetupEditNotification(msg);
@@ -1193,7 +1215,9 @@ public sealed class SetupEditorView : UserControl
 
         if (!string.IsNullOrWhiteSpace(text))
         {
-            Clipboard.SetText(text);
+            if (!UiSafe.TryRun(this, StatusMessage, "Clipboard copy failed: ", "Clipboard Error",
+                    "Could not copy the runtime command to the clipboard:", () => Clipboard.SetText(text)))
+                return;
             StatusMessage?.Invoke($"Copied to clipboard: {text}");
         }
     }

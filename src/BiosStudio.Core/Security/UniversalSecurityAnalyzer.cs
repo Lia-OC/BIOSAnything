@@ -95,6 +95,13 @@ public sealed class UniversalSecurityAnalyzer : ISecurityAnalyzer
         report.Findings.AddRange(full.Findings);
     }
 
+    /// <summary>
+    /// Converts an Intel FIT entry Size field to bytes. Per the Intel FIT spec (ID 599500, Table 4-1),
+    /// SIZE is the span of the component in 16-byte paragraphs for every component type.
+    /// </summary>
+    private static long FitSpanBytes(int sizeField, long fallback)
+        => sizeField > 0 ? (long)sizeField * 16 : fallback;
+
     private static BootGuardStatus AnalyzeIntelBootGuard(
         ReadOnlySpan<byte> imageBytes,
         ContainerInfo container,
@@ -181,15 +188,20 @@ public sealed class UniversalSecurityAnalyzer : ISecurityAnalyzer
                     hasAcm = true;
                     if (fOff >= 0)
                     {
-                        int acmLen = sizeField > 0 ? sizeField : 0x10000;
-                        protectedRanges.Add(new ProtectedRange
+                        // Per Intel FIT spec (ID 599500 Table 4-1), Size is the span in 16-byte paragraphs
+                        // for every entry type, not a byte count.
+                        int acmLen = (int)Math.Min(FitSpanBytes(sizeField, 0x10000), (long)biosEnd - fOff);
+                        if (acmLen > 0)
                         {
-                            Name = "Intel Startup ACM (FIT 0x02)",
-                            Offset = fOff,
-                            Length = Math.Min(acmLen, biosEnd - fOff),
-                            Severity = SecuritySeverity.CriticalBrickRisk,
-                            Reason = "Intel-signed Startup Authenticated Code Module.",
-                        });
+                            protectedRanges.Add(new ProtectedRange
+                            {
+                                Name = "Intel Startup ACM (FIT 0x02)",
+                                Offset = fOff,
+                                Length = acmLen,
+                                Severity = SecuritySeverity.CriticalBrickRisk,
+                                Reason = "Intel-signed Startup Authenticated Code Module.",
+                            });
+                        }
                     }
                     break;
 
@@ -197,8 +209,7 @@ public sealed class UniversalSecurityAnalyzer : ISecurityAnalyzer
                     if (fOff >= 0)
                     {
                         // Per Intel FIT spec, Type 0x07 Size is in 16-byte paragraphs
-                        int ibbLen = sizeField > 0 ? sizeField * 16 : 0x10000;
-                        if (fOff + ibbLen > biosEnd) ibbLen = biosEnd - fOff;
+                        int ibbLen = (int)Math.Min(FitSpanBytes(sizeField, 0x10000), (long)biosEnd - fOff);
                         if (ibbLen > 0)
                         {
                             protectedRanges.Add(new ProtectedRange
@@ -217,12 +228,12 @@ public sealed class UniversalSecurityAnalyzer : ISecurityAnalyzer
                     if (fOff >= 0 && sizeField > 0 && fOff + 8 <= biosEnd && imageBytes.Slice(fOff, 8).SequenceEqual(KeyManifestMagic))
                     {
                         hasKm = true;
-                        int kmLen = sizeField > 0 ? sizeField : 0x400;
+                        int kmLen = (int)Math.Min(FitSpanBytes(sizeField, 0x400), (long)biosEnd - fOff);
                         protectedRanges.Add(new ProtectedRange
                         {
                             Name = "Intel Boot Guard Key Manifest (__KEYM__)",
                             Offset = fOff,
-                            Length = Math.Min(kmLen, biosEnd - fOff),
+                            Length = kmLen,
                             Severity = SecuritySeverity.CriticalBrickRisk,
                             Reason = "Hardware-verified OEM Key Manifest (FIT Type 0x0B).",
                         });
@@ -232,7 +243,7 @@ public sealed class UniversalSecurityAnalyzer : ISecurityAnalyzer
                         // FIT 0x0B entries are commonly placeholders whose target is erased (0xFF) or zeroed:
                         // GB Z890 MASTER / GB W790 AI TOP (size 0, target 0xFF) and Clevo P7xx (size 0x241,
                         // target 0x00). Those are Boot Guard NOT provisioned — not a manifest (G4).
-                        int probe = sizeField > 0 ? Math.Min(sizeField, biosEnd - fOff) : Math.Min(16, biosEnd - fOff);
+                        int probe = (int)Math.Min(FitSpanBytes(sizeField, 16), (long)biosEnd - fOff);
                         if (probe <= 0 || IsErasedOrZero(imageBytes.Slice(fOff, probe)))
                             kmPlaceholder = true;
                         else
@@ -248,7 +259,9 @@ public sealed class UniversalSecurityAnalyzer : ISecurityAnalyzer
                     {
                         hasBpm = true;
                         bpmOffset = fOff;
-                        bpmSize = sizeField > 0 ? Math.Min(sizeField, biosEnd - fOff) : Math.Min(0x2000, biosEnd - fOff);
+                        // Per Intel FIT spec, Size is in 16-byte paragraphs: the __IBBS__ element lives
+                        // past the __ACBP__ header inside this span, so it must cover the full manifest.
+                        bpmSize = (int)Math.Min(FitSpanBytes(sizeField, 0x2000), (long)biosEnd - fOff);
                         if (fOff + 0x12 <= biosEnd)
                         {
                             bpmStructVersion = imageBytes[fOff + 0x08];
@@ -267,7 +280,7 @@ public sealed class UniversalSecurityAnalyzer : ISecurityAnalyzer
                     }
                     else if (fOff >= 0)
                     {
-                        int probe = sizeField > 0 ? Math.Min(sizeField, biosEnd - fOff) : Math.Min(16, biosEnd - fOff);
+                        int probe = (int)Math.Min(FitSpanBytes(sizeField, 16), (long)biosEnd - fOff);
                         if (probe <= 0 || IsErasedOrZero(imageBytes.Slice(fOff, probe)))
                             bpmPlaceholder = true;
                         else

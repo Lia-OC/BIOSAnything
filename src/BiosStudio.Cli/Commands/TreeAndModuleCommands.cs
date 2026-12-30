@@ -384,7 +384,30 @@ internal static class TreeAndModuleCommands
             EnginePayload = parent,
         });
 
-        return GuardedApply.Apply(fw, plan, pos[3], opts);
+        // QC fix 2026-12-30 (F21): the rebuild anchors InsertNode on the FV base offset, but FfRebuilder.InsertFfsFile
+        // writes the new file into the volume's trailing free space. The guard/policy must see the destination slot
+        // (free-space range), not [FV base, FV base + payload.Length) — the latter falsely overlapped a FIT table
+        // sitting just after the FV header and blocked every normal ->0x100 B insert into the main BIOS volume.
+        FirmwarePatchPlan? guardPlan = null;
+        if (parent.Kind == FirmwareNodeKind.FirmwareVolume)
+        {
+            var free = parent.Children.FirstOrDefault(c => c.Kind == FirmwareNodeKind.FreeSpace);
+            if (free != null && free.Offset >= 0 && free.Length > 0)
+            {
+                guardPlan = new FirmwarePatchPlan();
+                guardPlan.Operations.Add(new PatchOperation
+                {
+                    Kind = PatchOperationKind.InsertNode,
+                    Description = plan.Operations[0].Description,
+                    TargetNodeId = parent.Id,
+                    Offset = free.Offset,
+                    NewBytes = payload,
+                    EnginePayload = parent,
+                });
+            }
+        }
+
+        return GuardedApply.Apply(fw, plan, pos[3], opts, guardPlan: guardPlan);
     }
 
     private static int RunFreeSpace(string romPath, CliGlobalOptions opts)

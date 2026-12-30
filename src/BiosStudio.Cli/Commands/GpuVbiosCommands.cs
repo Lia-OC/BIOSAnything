@@ -63,6 +63,7 @@ internal static class GpuVbiosCommands
                 {
                     Success = false,
                     res.Error,
+                    ExitCode = 2,
                     Generation = res.Generation.ToString(),
                     res.GenerationAutoDetected,
                     OutputPath = (string?)null,

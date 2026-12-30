@@ -23,8 +23,10 @@ public static class Splicer
         => Materialize(work, events, out _);
 
     /// <summary>
-    /// Materializes <paramref name="events"/> over <paramref name="work"/> in ascending original-offset order
-    /// (deletes before inserts at equal offsets). <paramref name="outOffs"/> records the output coordinate
+    /// Materializes <paramref name="events"/> over <paramref name="work"/> in ascending original-offset order.
+    /// At equal offsets, a pure insert (empty <see cref="SpliceEvent.Prev"/>) is applied before a delete/replace
+    /// event, so "insert at X + delete at X" is expressible: the insert lands at X in the output immediately
+    /// before the deleted span. <paramref name="outOffs"/> records the output coordinate
     /// where each input event acted (-1 if skipped due to overlap, bounds, or <see cref="SpliceEvent.Prev"/> mismatch).
     /// </summary>
     public static (byte[] Bytes, List<string> Warnings) Materialize(
@@ -43,7 +45,9 @@ public static class Splicer
         var sorted = events
             .Select((e, i) => (Event: e, Index: i))
             .OrderBy(x => x.Event.Off)
-            .ThenBy(x => x.Event.Prev.Length > 0 ? 0 : 1)
+            // Pure inserts first at equal offsets: the insert writes at pos == Off without advancing pos,
+            // so a same-offset delete/replace still sees e.Off >= pos and consumes its Prev span afterwards.
+            .ThenBy(x => x.Event.Prev.Length > 0 ? 1 : 0)
             .ToList();
 
         using var ms = new MemoryStream(work.Length + 256);

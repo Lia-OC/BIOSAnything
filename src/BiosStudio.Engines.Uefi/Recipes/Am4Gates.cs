@@ -42,12 +42,13 @@ internal static class Am4Gates
     /// real names are <c>WRX80D8-2T</c> / <c>Pro-WS-WRX80E-SAGE</c>.
     /// </summary>
     public static readonly Regex HedtBoardMarker = new(
-        @"(sWRX8|sTRX4|sTRX8|sTR5|WRX80|WRX90|TRX40|TRX50|Threadripper|EPYC|Zenith\s*II|Zenith|X399)",
+        @"(sWRX8|sTRX4|sTRX8|sTR5|WRX80|WRX90|TRX40|TRX50|Threadripper|EPYC|Zenith\s*II|Zenith|X399|M12SWA)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    /// <summary>HEDT/workstation board strings WITHOUT the EPYC server token (used by EPYC recipes to veto HEDT only).</summary>
+    /// <summary>HEDT/workstation board strings WITHOUT the EPYC server token (used by EPYC recipes to veto HEDT only).
+    /// <c>M12SWA</c> is the Supermicro WRX80 board (M12SWA-TF) whose filename carries no "WRX80" string.</summary>
     public static readonly Regex HedtWorkstationBoardMarker = new(
-        @"(sWRX8|sTRX4|sTRX8|sTR5|WRX80|WRX90|TRX40|TRX50|Threadripper|Zenith\s*II|Zenith|X399)",
+        @"(sWRX8|sTRX4|sTRX8|sTR5|WRX80|WRX90|TRX40|TRX50|Threadripper|Zenith\s*II|Zenith|X399|M12SWA)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     /// <summary>HEDT/workstation question-name markers without the EPYC server token.</summary>
@@ -97,17 +98,22 @@ internal static class Am4Gates
     public static bool IsHedtPlatform(IFirmwareImage image, UefiSetupModel setup)
     {
         if (setup.AllQuestions.Any(q => HedtMarker.IsMatch(q.Name))) return true;
-        return HedtBoardMarker.IsMatch(BoardHaystack(image, setup));
+        if (HedtBoardMarker.IsMatch(BoardHaystack(image, setup))) return true;
+        // Raw WRX80 / sWRX8 / ChagallWS marker: catches Supermicro M12SWA-TF images whose filename has no "WRX80".
+        return Wrx80Gates.HasWrx80Marker(image, setup);
     }
 
     /// <summary>
     /// True for an AMD HEDT/workstation board (sTRX4/sWRX8/sTR5; TRX40/WRX80/WRX90/Threadripper) but NOT for an
     /// EPYC server image whose filename happens to contain "EPYC" — used by the EPYC recipes to veto HEDT boards.
+    /// Also true when the image carries a raw WRX80 / sWRX8 / ChagallWS marker (e.g. Supermicro M12SWA-TF, which
+    /// names no WRX80 string in its filename or Setup questions but embeds sWRX8/ChagallWS in the raw image).
     /// </summary>
     public static bool IsHedtWorkstationPlatform(IFirmwareImage image, UefiSetupModel setup)
     {
         if (setup.AllQuestions.Any(q => HedtWorkstationQuestionMarker.IsMatch(q.Name))) return true;
-        return HedtWorkstationBoardMarker.IsMatch(BoardHaystack(image, setup));
+        if (HedtWorkstationBoardMarker.IsMatch(BoardHaystack(image, setup))) return true;
+        return Wrx80Gates.HasWrx80Marker(image, setup);
     }
 
     private static string BoardHaystack(IFirmwareImage image, UefiSetupModel setup)

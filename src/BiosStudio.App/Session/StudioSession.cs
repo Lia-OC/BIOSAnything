@@ -189,6 +189,10 @@ public sealed class StudioSession
     private readonly List<string> _committedChanges = new();
     private int _committedSetupEditBaseline;
     private int _opSeq;
+    // Serialises the live session state (queued operations, history, committed-change bookkeeping and any
+    // multi-step Setup/recipe work) between the UI thread and the background recipe-evaluation / Preview /
+    // BuildPlan / dry-build tasks. Re-entrant monitor; never held across an await or event callback.
+    private readonly object _gate = new();
 
     public string FilePath { get; }
     public string FileName => Path.GetFileName(FilePath);
@@ -223,15 +227,41 @@ public sealed class StudioSession
 
     public int TotalNodeCount { get; }
 
-    // Live edit state
-    public IReadOnlyList<SessionChangeRecord> History => _history;
-    public IReadOnlyList<PatchOperation> QueuedOperations => _queuedOps;
-    public int SetupPendingCount => Math.Max(0, (Image.Setup?.PendingEdits.Count ?? 0) - _committedSetupEditBaseline);
-    public int TotalPendingCount => _queuedOps.Count + SetupPendingCount;
-    public bool HasPendingChanges => TotalPendingCount > 0;
+    // Live edit state (snapshots taken under the session gate so background readers never enumerate a
+    // list that the UI thread is mutating, and vice versa — QC F2).
+    public IReadOnlyList<SessionChangeRecord> History { get { lock (_gate) return _history.ToList(); } }
+    public IReadOnlyList<PatchOperation> QueuedOperations { get { lock (_gate) return _queuedOps.ToList(); } }
+    public int SetupPendingCount
+    {
+        get { lock (_gate) return Math.Max(0, (Image.Setup?.PendingEdits.Count ?? 0) - _committedSetupEditBaseline); }
+    }
+    public int TotalPendingCount
+    {
+        get { lock (_gate) return _queuedOps.Count + Math.Max(0, (Image.Setup?.PendingEdits.Count ?? 0) - _committedSetupEditBaseline); }
+    }
+    public bool HasPendingChanges { get { lock (_gate) return TotalPendingCount > 0; } }
     public bool IsWrapped => Detection.Container.WrapperKind != WrapperKind.None;
 
     public event Action? ChangesUpdated;
+
+    /// <summary>
+    /// Runs <paramref name="func"/> while holding the session state gate. Recipe Preview/BuildPlan work, Setup
+    /// edits and dry-build plan compilation all take this same gate so a background task can never observe or
+    /// mutate a half-written queued-operation list / Setup pending-edit stack (QC F2). Keep the delegate short:
+    /// it runs on the calling thread and must not block on the UI thread or await.
+    /// </summary>
+    public T RunExclusive<T>(Func<T> func)
+    {
+        ArgumentNullException.ThrowIfNull(func);
+        lock (_gate) return func();
+    }
+
+    /// <summary>Runs <paramref name="action"/> while holding the session state gate (see <see cref="RunExclusive{T}"/>).</summary>
+    public void RunExclusive(Action action)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        lock (_gate) action();
+    }
 
     // ---- Shared recipe evaluation cache (dashboard "what can I do" strip + Patch Studio recipe list) ----
 
@@ -300,11 +330,16 @@ public sealed class StudioSession
 
                 try
                 {
-                    var remembered = GetRememberedRecipeParameters(rec.Id);
-                    var preview = rec is IParameterizedModRecipe pr && remembered is { Count: > 0 }
-                        ? pr.Preview(img, remembered)
-                        : rec.Preview(img);
-                    list.Add(new RecipeEvaluation(rec, preview, true, preview.IsApplicable));
+                    // Preview reads Setup questions/defaults that the UI thread can mutate; serialise it with
+                    // Setup edits + queued-operation bookkeeping through the session gate (QC F2).
+                    lock (_gate)
+                    {
+                        var remembered = GetRememberedRecipeParameters(rec.Id);
+                        var preview = rec is IParameterizedModRecipe pr && remembered is { Count: > 0 }
+                            ? pr.Preview(img, remembered)
+                            : rec.Preview(img);
+                        list.Add(new RecipeEvaluation(rec, preview, true, preview.IsApplicable));
+                    }
                 }
                 catch
                 {
@@ -328,13 +363,16 @@ public sealed class StudioSession
     /// <summary>Replaces one cached evaluation after an interactive re-preview with non-default parameters.</summary>
     public void UpdateRecipeEvaluation(RecipeEvaluation updated)
     {
-        var current = _recipeEvaluations;
-        if (current == null) return;
-        var list = current.ToList();
-        int idx = list.FindIndex(e => e.Recipe.Id.Equals(updated.Recipe.Id, StringComparison.OrdinalIgnoreCase));
-        if (idx < 0) return;
-        list[idx] = updated;
-        _recipeEvaluations = list;
+        lock (_gate)
+        {
+            var current = _recipeEvaluations;
+            if (current == null) return;
+            var list = current.ToList();
+            int idx = list.FindIndex(e => e.Recipe.Id.Equals(updated.Recipe.Id, StringComparison.OrdinalIgnoreCase));
+            if (idx < 0) return;
+            list[idx] = updated;
+            _recipeEvaluations = list;
+        }
     }
 
     private StudioSession(
@@ -1154,14 +1192,17 @@ public sealed class StudioSession
     public void QueueOperation(PatchOperation op, string category, string? description = null)
     {
         ArgumentNullException.ThrowIfNull(op);
-        var stamped = WithNextSequence(op);
-        _queuedOps.Add(stamped);
-        _history.Add(new SessionChangeRecord
+        lock (_gate)
         {
-            Category = category,
-            Description = description ?? stamped.Description,
-            Operations = [stamped],
-        });
+            var stamped = WithNextSequence(op);
+            _queuedOps.Add(stamped);
+            _history.Add(new SessionChangeRecord
+            {
+                Category = category,
+                Description = description ?? stamped.Description,
+                Operations = [stamped],
+            });
+        }
         ChangesUpdated?.Invoke();
     }
 
@@ -1169,26 +1210,32 @@ public sealed class StudioSession
     {
         var list = ops.Select(WithNextSequence).ToList();
         if (list.Count == 0) return list;
-        _queuedOps.AddRange(list);
-        _history.Add(new SessionChangeRecord
+        lock (_gate)
         {
-            Category = category,
-            Description = description,
-            Operations = list,
-        });
+            _queuedOps.AddRange(list);
+            _history.Add(new SessionChangeRecord
+            {
+                Category = category,
+                Description = description,
+                Operations = list,
+            });
+        }
         ChangesUpdated?.Invoke();
         return list;
     }
 
     public void RecordSetupEditNotification(string description, int editCount = 1)
     {
-        _history.Add(new SessionChangeRecord
+        lock (_gate)
         {
-            Category = "Setup",
-            Description = description,
-            IsSetupEdit = true,
-            SetupEditCount = Math.Max(1, editCount),
-        });
+            _history.Add(new SessionChangeRecord
+            {
+                Category = "Setup",
+                Description = description,
+                IsSetupEdit = true,
+                SetupEditCount = Math.Max(1, editCount),
+            });
+        }
         ChangesUpdated?.Invoke();
     }
 
@@ -1203,37 +1250,40 @@ public sealed class StudioSession
         ArgumentNullException.ThrowIfNull(result);
 
         List<PatchOperation> opsToQueue;
-        if (Image is UefiFirmwareImage uefi && uefi.UefiSetup != null && newSetupEdits > 0)
+        lock (_gate)
         {
-            var setupOps = uefi.UefiSetup.BuildPatchPlan().Operations;
-            opsToQueue = result.Plan.Operations
-                .Where(op => !setupOps.Any(sop => OperationsEquivalent(sop, op)))
-                .Select(WithNextSequence)
-                .ToList();
-        }
-        else if (Image is not UefiFirmwareImage && newSetupEdits > 0)
-        {
-            opsToQueue = result.Plan.Operations
-                .Where(op => op.Kind != PatchOperationKind.UpdateSetupDefaults)
-                .Select(WithNextSequence)
-                .ToList();
-        }
-        else
-        {
-            opsToQueue = result.Plan.Operations.Select(WithNextSequence).ToList();
-        }
+            if (Image is UefiFirmwareImage uefi && uefi.UefiSetup != null && newSetupEdits > 0)
+            {
+                var setupOps = uefi.UefiSetup.BuildPatchPlan().Operations;
+                opsToQueue = result.Plan.Operations
+                    .Where(op => !setupOps.Any(sop => OperationsEquivalent(sop, op)))
+                    .Select(WithNextSequence)
+                    .ToList();
+            }
+            else if (Image is not UefiFirmwareImage && newSetupEdits > 0)
+            {
+                opsToQueue = result.Plan.Operations
+                    .Where(op => op.Kind != PatchOperationKind.UpdateSetupDefaults)
+                    .Select(WithNextSequence)
+                    .ToList();
+            }
+            else
+            {
+                opsToQueue = result.Plan.Operations.Select(WithNextSequence).ToList();
+            }
 
-        if (opsToQueue.Count > 0)
-            _queuedOps.AddRange(opsToQueue);
+            if (opsToQueue.Count > 0)
+                _queuedOps.AddRange(opsToQueue);
 
-        _history.Add(new SessionChangeRecord
-        {
-            Category = "Recipe",
-            Description = $"{recipe.Name}: {result.Summary}",
-            Operations = opsToQueue,
-            IsSetupEdit = newSetupEdits > 0,
-            SetupEditCount = Math.Max(0, newSetupEdits),
-        });
+            _history.Add(new SessionChangeRecord
+            {
+                Category = "Recipe",
+                Description = $"{recipe.Name}: {result.Summary}",
+                Operations = opsToQueue,
+                IsSetupEdit = newSetupEdits > 0,
+                SetupEditCount = Math.Max(0, newSetupEdits),
+            });
+        }
 
         ChangesUpdated?.Invoke();
         return opsToQueue.Count;
@@ -1249,68 +1299,86 @@ public sealed class StudioSession
 
     public bool UndoLastSetupEdit()
     {
-        if (Image.Setup == null || Image.Setup.PendingEdits.Count == 0)
-            return false;
-        // A recipe record may cover N Setup edits; undo as many as that record queued so the
-        // history record and the pending-edit stack stay in sync (previously only 1 was undone
-        // while the whole record was dropped, leaving N-1 orphaned edits).
-        int idx = _history.FindLastIndex(r => r.IsSetupEdit);
-        int steps = idx >= 0 ? Math.Max(1, _history[idx].SetupEditCount) : 1;
-        bool any = false;
-        for (int i = 0; i < steps; i++)
-            any |= Image.Setup.UndoLastEdit();
-        bool removedOps = false;
-        if (idx >= 0)
+        bool changed;
+        lock (_gate)
         {
-            // Mixed recipe records (Setup edits + binary/module operations) must drop their queued
-            // operations too, matching UndoLast bookkeeping — otherwise they stay queued invisibly.
-            var rec = _history[idx];
-            foreach (var op in rec.Operations) removedOps |= _queuedOps.Remove(op);
-            _history.RemoveAt(idx);
+            if (Image.Setup == null || Image.Setup.PendingEdits.Count == 0)
+                return false;
+            // A recipe record may cover N Setup edits; undo as many as that record queued so the
+            // history record and the pending-edit stack stay in sync (previously only 1 was undone
+            // while the whole record was dropped, leaving N-1 orphaned edits).
+            int idx = _history.FindLastIndex(r => r.IsSetupEdit);
+            int steps = idx >= 0 ? Math.Max(1, _history[idx].SetupEditCount) : 1;
+            bool any = false;
+            for (int i = 0; i < steps; i++)
+                any |= Image.Setup.UndoLastEdit();
+            bool removedOps = false;
+            if (idx >= 0)
+            {
+                // Mixed recipe records (Setup edits + binary/module operations) must drop their queued
+                // operations too, matching UndoLast bookkeeping — otherwise they stay queued invisibly.
+                var rec = _history[idx];
+                foreach (var op in rec.Operations) removedOps |= _queuedOps.Remove(op);
+                _history.RemoveAt(idx);
+            }
+            changed = any || removedOps;
         }
-        if (any || removedOps) ChangesUpdated?.Invoke();
-        return any || removedOps;
+        if (changed) ChangesUpdated?.Invoke();
+        return changed;
     }
 
     public void RemoveOperationsWhere(Predicate<PatchOperation> match)
     {
-        int removed = _queuedOps.RemoveAll(match);
-        foreach (var rec in _history)
-            rec.Operations.RemoveAll(match);
-        _history.RemoveAll(r => !r.IsSetupEdit && r.Operations.Count == 0);
+        int removed;
+        lock (_gate)
+        {
+            removed = _queuedOps.RemoveAll(match);
+            foreach (var rec in _history)
+                rec.Operations.RemoveAll(match);
+            _history.RemoveAll(r => !r.IsSetupEdit && r.Operations.Count == 0);
+        }
         if (removed > 0) ChangesUpdated?.Invoke();
     }
 
     public bool UndoLast(out string message)
     {
-        if (_history.Count == 0)
+        bool changed;
+        lock (_gate)
         {
-            if (Image.Setup != null && Image.Setup.PendingEdits.Count > 0 && Image.Setup.UndoLastEdit())
+            if (_history.Count == 0)
             {
-                message = "Undid last Setup edit.";
-                ChangesUpdated?.Invoke();
-                return true;
+                if (Image.Setup != null && Image.Setup.PendingEdits.Count > 0 && Image.Setup.UndoLastEdit())
+                {
+                    message = "Undid last Setup edit.";
+                    changed = true;
+                }
+                else
+                {
+                    message = "Nothing to undo.";
+                    changed = false;
+                }
             }
-            message = "Nothing to undo.";
-            return false;
+            else
+            {
+                var last = _history[^1];
+                _history.RemoveAt(_history.Count - 1);
+
+                if (last.IsSetupEdit)
+                {
+                    int steps = Math.Max(1, last.SetupEditCount);
+                    for (int i = 0; i < steps; i++)
+                        Image.Setup?.UndoLastEdit();
+                }
+
+                foreach (var op in last.Operations)
+                    _queuedOps.Remove(op);
+
+                message = $"Undid [{last.Category}]: {last.Description}";
+                changed = true;
+            }
         }
-
-        var last = _history[^1];
-        _history.RemoveAt(_history.Count - 1);
-
-        if (last.IsSetupEdit)
-        {
-            int steps = Math.Max(1, last.SetupEditCount);
-            for (int i = 0; i < steps; i++)
-                Image.Setup?.UndoLastEdit();
-        }
-
-        foreach (var op in last.Operations)
-            _queuedOps.Remove(op);
-
-        message = $"Undid [{last.Category}]: {last.Description}";
-        ChangesUpdated?.Invoke();
-        return true;
+        if (changed) ChangesUpdated?.Invoke();
+        return changed;
     }
 
     private PatchOperation WithNextSequence(PatchOperation op) => new()
@@ -1330,24 +1398,30 @@ public sealed class StudioSession
 
     public FirmwarePatchPlan CompileEffectivePlan(bool allowProtectedOverride, bool rewrapOuter)
     {
-        var plan = new FirmwarePatchPlan
+        // Snapshot the queued operations / history / Setup pending edits under the gate: a dry build runs on a
+        // background thread while the UI stays live, so an unguarded enumeration raced QueueOperation/Undo
+        // (QC F2: "Collection was modified" false dry-build failures).
+        lock (_gate)
         {
-            AllowProtectedRangeOverride = allowProtectedOverride,
-            RewrapOuterContainer = rewrapOuter,
-        };
+            var plan = new FirmwarePatchPlan
+            {
+                AllowProtectedRangeOverride = allowProtectedOverride,
+                RewrapOuterContainer = rewrapOuter,
+            };
 
-        if (Image is UefiFirmwareImage uefi && uefi.UefiSetup != null && uefi.UefiSetup.PendingEdits.Count > 0)
-        {
-            var setupPlan = uefi.UefiSetup.BuildPatchPlan();
-            plan.Operations.AddRange(setupPlan.Operations);
-            plan.Notes.AddRange(setupPlan.Notes);
+            if (Image is UefiFirmwareImage uefi && uefi.UefiSetup != null && uefi.UefiSetup.PendingEdits.Count > 0)
+            {
+                var setupPlan = uefi.UefiSetup.BuildPatchPlan();
+                plan.Operations.AddRange(setupPlan.Operations);
+                plan.Notes.AddRange(setupPlan.Notes);
+            }
+
+            plan.Operations.AddRange(_queuedOps);
+            foreach (var rec in _history)
+                plan.Notes.Add($"[{rec.Category}] {rec.Description}");
+
+            return plan;
         }
-
-        plan.Operations.AddRange(_queuedOps);
-        foreach (var rec in _history)
-            plan.Notes.Add($"[{rec.Category}] {rec.Description}");
-
-        return plan;
     }
 
     public BuildResult BuildAndVerify(bool allowProtectedOverride, bool rewrapOuter)
@@ -1515,7 +1589,8 @@ public sealed class StudioSession
     public string GenerateFlashRecoverySheet(BuildResult res, string outputFileName, bool wasRewrapped)
     {
         byte[] orig = wasRewrapped ? OriginalFileBytes : Image.RawBytes;
-        var notes = _history.Select(h => $"[{h.Category}] {h.Description}").ToList();
+        List<string> notes;
+        lock (_gate) notes = _history.Select(h => $"[{h.Category}] {h.Description}").ToList();
         return FlashRecoverySheetGenerator.Generate(
             orig,
             res.OutputBytes,
@@ -1547,7 +1622,9 @@ public sealed class StudioSession
 
         int count = 0;
 
-        var editedTargets = setup.PendingEdits.Select(e => e.TargetId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> editedTargets;
+        lock (_gate)
+            editedTargets = setup.PendingEdits.Select(e => e.TargetId).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var editedQuestions = setup.AllQuestions.Where(q => editedTargets.Contains(q.Id) && q.VarRef != null).ToList();
         if (editedQuestions.Count > 0)
         {
@@ -1604,70 +1681,76 @@ public sealed class StudioSession
     /// </summary>
     public void CommitSaved()
     {
-        if (Image.Setup != null)
+        lock (_gate)
         {
-            var edits = Image.Setup.PendingEdits;
-            for (int i = Math.Min(_committedSetupEditBaseline, edits.Count); i < edits.Count; i++)
+            if (Image.Setup != null)
             {
-                var e = edits[i];
-                _committedChanges.Add($"- `{e.TargetId}` **{e.PropertyName}**: `{e.OldValue}` → `{e.NewValue}` — {e.Description}");
+                var edits = Image.Setup.PendingEdits;
+                for (int i = Math.Min(_committedSetupEditBaseline, edits.Count); i < edits.Count; i++)
+                {
+                    var e = edits[i];
+                    _committedChanges.Add($"- `{e.TargetId}` **{e.PropertyName}**: `{e.OldValue}` → `{e.NewValue}` — {e.Description}");
+                }
+                _committedSetupEditBaseline = edits.Count;
             }
-            _committedSetupEditBaseline = edits.Count;
-        }
-        foreach (var op in _queuedOps)
-            _committedChanges.Add($"- **[{op.Kind}]** {op.Description} (offset `0x{op.Offset:X}`, {op.NewBytes.Length:N0} bytes)");
+            foreach (var op in _queuedOps)
+                _committedChanges.Add($"- **[{op.Kind}]** {op.Description} (offset `0x{op.Offset:X}`, {op.NewBytes.Length:N0} bytes)");
 
-        _queuedOps.Clear();
-        _history.Clear();
+            _queuedOps.Clear();
+            _history.Clear();
+        }
         ChangesUpdated?.Invoke();
     }
 
     public string ExportChangelogMarkdown()
     {
-        var sb = new StringBuilder();
-        sb.AppendLine($"# BIOSAnything — Firmware Modification Changelog");
-        sb.AppendLine();
-        sb.AppendLine($"- **Source File:** `{FileName}` ({OriginalFileBytes.Length:N0} bytes)");
-        sb.AppendLine($"- **Firmware Family:** `{Image.Family}` ({EngineName})");
-        sb.AppendLine($"- **Wrapper:** `{Detection.Container.WrapperKind}` — {Detection.Container.Description}");
-        sb.AppendLine($"- **Boot Guard:** `{Security.BootGuard.Profile}` — {Security.BootGuard.Summary}");
-        if (IntelMe != null)
-            sb.AppendLine($"- **Intel ME/CSME:** `v{IntelMe.VersionString}` ({IntelMe.SkuHint}, {IntelMe.Partitions.Count} `$FPT` partitions)");
-        sb.AppendLine($"- **SHA-256 (Original):** `{HexUtil.ComputeSha256Hex(OriginalFileBytes)}`");
-        sb.AppendLine($"- **Generated:** `{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}`");
-        sb.AppendLine();
-
-        sb.AppendLine($"## Queued Changes ({TotalPendingCount})");
-        sb.AppendLine();
-
-        if (Image.Setup != null && Image.Setup.PendingEdits.Count > 0)
+        lock (_gate)
         {
-            sb.AppendLine("### Setup & Menu Edits");
-            foreach (var e in Image.Setup.PendingEdits)
-                sb.AppendLine($"- `{e.TargetId}` **{e.PropertyName}**: `{e.OldValue}` → `{e.NewValue}` — {e.Description}");
+            var sb = new StringBuilder();
+            sb.AppendLine($"# BIOSAnything — Firmware Modification Changelog");
             sb.AppendLine();
-        }
-
-        if (_queuedOps.Count > 0)
-        {
-            sb.AppendLine("### Binary / Module / Patch Operations");
-            foreach (var op in _queuedOps)
-                sb.AppendLine($"- **[{op.Kind}]** {op.Description} (offset `0x{op.Offset:X}`, {op.NewBytes.Length:N0} bytes)");
+            sb.AppendLine($"- **Source File:** `{FileName}` ({OriginalFileBytes.Length:N0} bytes)");
+            sb.AppendLine($"- **Firmware Family:** `{Image.Family}` ({EngineName})");
+            sb.AppendLine($"- **Wrapper:** `{Detection.Container.WrapperKind}` — {Detection.Container.Description}");
+            sb.AppendLine($"- **Boot Guard:** `{Security.BootGuard.Profile}` — {Security.BootGuard.Summary}");
+            if (IntelMe != null)
+                sb.AppendLine($"- **Intel ME/CSME:** `v{IntelMe.VersionString}` ({IntelMe.SkuHint}, {IntelMe.Partitions.Count} `$FPT` partitions)");
+            sb.AppendLine($"- **SHA-256 (Original):** `{HexUtil.ComputeSha256Hex(OriginalFileBytes)}`");
+            sb.AppendLine($"- **Generated:** `{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}`");
             sb.AppendLine();
-        }
 
-        if (_committedChanges.Count > 0)
-        {
-            sb.AppendLine($"### Changes Committed in the Last Saved Image ({_committedChanges.Count})");
-            foreach (var line in _committedChanges)
-                sb.AppendLine(line);
+            sb.AppendLine($"## Queued Changes ({TotalPendingCount})");
             sb.AppendLine();
+
+            if (Image.Setup != null && Image.Setup.PendingEdits.Count > 0)
+            {
+                sb.AppendLine("### Setup & Menu Edits");
+                foreach (var e in Image.Setup.PendingEdits)
+                    sb.AppendLine($"- `{e.TargetId}` **{e.PropertyName}**: `{e.OldValue}` → `{e.NewValue}` — {e.Description}");
+                sb.AppendLine();
+            }
+
+            if (_queuedOps.Count > 0)
+            {
+                sb.AppendLine("### Binary / Module / Patch Operations");
+                foreach (var op in _queuedOps)
+                    sb.AppendLine($"- **[{op.Kind}]** {op.Description} (offset `0x{op.Offset:X}`, {op.NewBytes.Length:N0} bytes)");
+                sb.AppendLine();
+            }
+
+            if (_committedChanges.Count > 0)
+            {
+                sb.AppendLine($"### Changes Committed in the Last Saved Image ({_committedChanges.Count})");
+                foreach (var line in _committedChanges)
+                    sb.AppendLine(line);
+                sb.AppendLine();
+            }
+
+            if (TotalPendingCount == 0 && _committedChanges.Count == 0)
+                sb.AppendLine("_No pending modifications._");
+
+            return sb.ToString();
         }
-
-        if (TotalPendingCount == 0 && _committedChanges.Count == 0)
-            sb.AppendLine("_No pending modifications._");
-
-        return sb.ToString();
     }
 
     public static IEnumerable<FirmwareNode> FlattenNodes(FirmwareNode? node)

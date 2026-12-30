@@ -15,6 +15,8 @@ public sealed class PhoenixLzssCodec : ICompressionCodec
     public const int MinMatchLen = 3;
     public const int InitialRingPos = RingSize - MaxMatchLen; // 4078 (0xFEE)
     public const byte DefaultRingFill = 0x20;
+    /// <summary>Sanity cap for a declared LZSS output size; protects against header-declared multi-gigabyte allocations.</summary>
+    public const int MaxOutputSize = 64 * 1024 * 1024;
 
     public CodecId Id => CodecId.PhoenixLzss;
     public string Name => "Phoenix LZSS (4KB Ring)";
@@ -23,15 +25,33 @@ public sealed class PhoenixLzssCodec : ICompressionCodec
 
     public CodecResult Decode(ReadOnlySpan<byte> input, CodecOptions? options = null)
     {
+        try
+        {
+            return DecodeCore(input, options);
+        }
+        catch (Exception ex) when (ex is OutOfMemoryException or OverflowException or ArgumentOutOfRangeException or IndexOutOfRangeException)
+        {
+            return CodecResult.Fail(Id, $"{Name}: decode failed: {ex.Message}");
+        }
+    }
+
+    private CodecResult DecodeCore(ReadOnlySpan<byte> input, CodecOptions? options)
+    {
         int? expected = options?.ExpectedUncompressedSize;
         if (expected == 0 || (input.Length == 0 && !expected.HasValue))
             return CodecResult.Ok(Array.Empty<byte>(), Id, 0);
+
+        if (expected is int expSize && (expSize < 0 || expSize > MaxOutputSize))
+            return CodecResult.Fail(Id, $"{Name}: declared output size {expSize} B exceeds the {MaxOutputSize >> 20} MB sanity limit.");
 
         byte[] ring = new byte[RingSize];
         Array.Fill(ring, DefaultRingFill);
         int r = InitialRingPos;
 
-        var output = expected.HasValue ? new List<byte>(expected.Value) : new List<byte>(Math.Max(256, input.Length * 2));
+        // Cap pre-allocation: never reserve the full ROM-declared size up front (the loops bound output anyway).
+        var output = expected.HasValue
+            ? new List<byte>(Math.Min(expected.Value, 1 << 20))
+            : new List<byte>(Math.Max(256, Math.Min(input.Length, 512 * 1024) * 2));
         int srcPos = 0;
         uint flags = 0;
 

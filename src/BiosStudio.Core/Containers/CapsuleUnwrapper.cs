@@ -46,6 +46,9 @@ public sealed class UnwrapResult
 
     /// <summary>
     /// Re-attaches the original prefix header and trailer bytes around <paramref name="modifiedPayload"/>.
+    /// When the header starts with an EFI_CAPSULE_HEADER, <c>CapsuleImageSize</c> (+0x18) is rewritten to the
+    /// new total length (and the FMP image header's <c>UpdateImageSize</c> when it sits in the header), so a
+    /// length-changing payload cannot produce a capsule whose declared size disagrees with the file.
     /// Note: Cryptographic signatures inside the original wrapper will NOT be valid for modified payloads.
     /// </summary>
     public byte[] Rewrap(ReadOnlySpan<byte> modifiedPayload)
@@ -55,11 +58,64 @@ public sealed class UnwrapResult
 
         int hLen = HeaderBytes?.Length ?? 0;
         int tLen = TrailerBytes?.Length ?? 0;
-        var output = new byte[hLen + modifiedPayload.Length + tLen];
+        long totalLen = (long)hLen + modifiedPayload.Length + tLen;
+        if (totalLen > int.MaxValue)
+            throw new InvalidOperationException($"Re-wrapped capsule would be {totalLen} bytes, exceeding the supported image size.");
+        var output = new byte[(int)totalLen];
         if (hLen > 0) Buffer.BlockCopy(HeaderBytes!, 0, output, 0, hLen);
         modifiedPayload.CopyTo(output.AsSpan(hLen));
         if (tLen > 0) Buffer.BlockCopy(TrailerBytes!, 0, output, hLen + modifiedPayload.Length, tLen);
+
+        if (Container.CapsuleGuid != null)
+            PatchCapsuleSizes(output, hLen, modifiedPayload.Length);
         return output;
+    }
+
+    /// <summary>
+    /// Keeps the size fields inside a re-attached capsule header consistent with the new payload length:
+    /// <c>EFI_CAPSULE_HEADER.CapsuleImageSize</c> (+0x18) and, for FMP capsules whose image header is contiguous
+    /// in the header, <c>EFI_FIRMWARE_MANAGEMENT_CAPSULE_IMAGE_HEADER.UpdateImageSize</c> (imageHdr + 0x18).
+    /// </summary>
+    private void PatchCapsuleSizes(byte[] output, int hLen, int payloadLength)
+    {
+        if (hLen < 0x1C) return;
+
+        uint capsuleHdrSize = BinaryCursor.ReadU32LE(output, 16);
+        if (capsuleHdrSize < 0x1C || capsuleHdrSize > (uint)hLen)
+            return;
+
+        BinaryCursor.WriteU32LE(output, 24, (uint)output.Length);
+
+        if (Container.WrapperKind != WrapperKind.UefiFmpCapsule)
+            return;
+
+        // EFI_FIRMWARE_MANAGEMENT_CAPSULE_HEADER at capsuleHdrSize:
+        // Version(4), EmbeddedDriverCount(2), PayloadItemCount(2), ItemOffsetList[u64...].
+        int fmpOff = (int)capsuleHdrSize;
+        if (fmpOff + 16 > hLen) return;
+        uint fmpVer = BinaryCursor.ReadU32LE(output, fmpOff);
+        ushort embeddedDrivers = BinaryCursor.ReadU16LE(output, fmpOff + 4);
+        ushort payloadItems = BinaryCursor.ReadU16LE(output, fmpOff + 6);
+        if (fmpVer != 1 || payloadItems == 0) return;
+
+        int itemListIdx = fmpOff + 8 + embeddedDrivers * 8;
+        if (itemListIdx + 8 > hLen) return;
+        ulong relItemOff = BinaryCursor.ReadU64LE(output, itemListIdx);
+        if (relItemOff > (ulong)(hLen - fmpOff)) return;
+        long imgHdrOffL = fmpOff + (long)relItemOff;
+        if (imgHdrOffL < fmpOff || imgHdrOffL > hLen - 28) return;
+
+        int imgHdrOff = (int)imgHdrOffL;
+        uint imgHdrVer = BinaryCursor.ReadU32LE(output, imgHdrOff);
+        int imgHdrSize = imgHdrVer switch { 1 => 28, 2 => 36, 3 => 44, _ => 36 };
+        // Only rewrite when the payload begins immediately after the image header (unsigned FMP); when an
+        // EFI_FIRMWARE_IMAGE_AUTHENTICATION block sits in between the header still includes it and the
+        // signed layout's UpdateImageSize semantics differ, so leave it alone (signature is invalid anyway).
+        if (hLen != imgHdrOff + imgHdrSize)
+            return;
+        if (imgHdrOff + 0x1C > hLen)
+            return;
+        BinaryCursor.WriteU32LE(output, imgHdrOff + 0x18, (uint)payloadLength);
     }
 }
 

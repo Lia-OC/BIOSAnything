@@ -30,13 +30,15 @@ internal static class LegacyFlagCompat
             case "--hii":
             case "--browser":
                 if (rest.Length < 1) { exitCode = CliRuntime.Fail(opts, $"Usage: {flag} <rom>", 1); return true; }
-                exitCode = SetupAndRecipeCommands.RunSetup(new[] { rest[0], "list" }, opts);
+                // QC fix 2026-12-30 (F25): forward the full argument list so the v2 handler rejects trailing extras
+                // instead of silently dropping them (exit 0).
+                exitCode = SetupAndRecipeCommands.RunSetup(new[] { rest[0], "list" }.Concat(rest.Skip(1)).ToArray(), opts);
                 return true;
 
             case "--suppwhy":
                 if (rest.Length < 1) { exitCode = CliRuntime.Fail(opts, "Usage: --suppwhy <rom> [question-id-or-query]", 1); return true; }
                 exitCode = rest.Length >= 2
-                    ? SetupAndRecipeCommands.RunSetup(new[] { rest[0], "why", rest[1] }, opts)
+                    ? SetupAndRecipeCommands.RunSetup(new[] { rest[0], "why" }.Concat(rest.Skip(1)).ToArray(), opts)
                     : SetupAndRecipeCommands.RunSetup(new[] { rest[0], "why" }, opts);
                 return true;
 
@@ -46,30 +48,39 @@ internal static class LegacyFlagCompat
 
             case "--rename":
                 if (rest.Length < 4) { exitCode = CliRuntime.Fail(opts, "Usage: --rename <rom> <q-id> <new-prompt> <out>", 1); return true; }
-                exitCode = SetupAndRecipeCommands.RunSetup(new[] { rest[0], "rename", rest[1], rest[2], rest[3] }, opts);
+                exitCode = SetupAndRecipeCommands.RunSetup(new[] { rest[0], "rename", rest[1], rest[2], rest[3] }.Concat(rest.Skip(4)).ToArray(), opts);
                 return true;
 
             case "--imglist":
                 if (rest.Length < 1) { exitCode = CliRuntime.Fail(opts, "Usage: --imglist <rom>", 1); return true; }
-                exitCode = MicrocodeImageTableCommands.RunImages(new[] { rest[0], "list" }, opts);
+                exitCode = MicrocodeImageTableCommands.RunImages(new[] { rest[0], "list" }.Concat(rest.Skip(1)).ToArray(), opts);
                 return true;
 
             case "--imgswap":
                 if (rest.Length < 4) { exitCode = CliRuntime.Fail(opts, "Usage: --imgswap <rom> <slot> <img-file> <out>", 1); return true; }
-                exitCode = MicrocodeImageTableCommands.RunImages(new[] { rest[0], "swap", rest[1], rest[2], rest[3] }, opts);
+                exitCode = MicrocodeImageTableCommands.RunImages(new[] { rest[0], "swap", rest[1], rest[2], rest[3] }.Concat(rest.Skip(4)).ToArray(), opts);
                 return true;
 
             case "--ucodelist":
                 if (rest.Length < 1) { exitCode = CliRuntime.Fail(opts, "Usage: --ucodelist <rom>", 1); return true; }
-                exitCode = MicrocodeImageTableCommands.RunUcode(new[] { rest[0], "list" }, opts);
+                exitCode = MicrocodeImageTableCommands.RunUcode(new[] { rest[0], "list" }.Concat(rest.Skip(1)).ToArray(), opts);
                 return true;
 
             case "--ucodeswap":
                 if (rest.Length < 3) { exitCode = CliRuntime.Fail(opts, "Usage: --ucodeswap <rom> <donor-rom> <out>", 1); return true; }
-                exitCode = MicrocodeImageTableCommands.RunUcode(new[] { rest[0], "swap", rest[1], rest[2] }, opts);
+                exitCode = MicrocodeImageTableCommands.RunUcode(new[] { rest[0], "swap", rest[1], rest[2] }.Concat(rest.Skip(3)).ToArray(), opts);
                 return true;
 
             case "--selftest":
+                // QC fix 2026-12-30 (F25): --selftest takes no arguments; trailing tokens used to be ignored (exit 0).
+                if (rest.Length > 0)
+                {
+                    exitCode = CliRuntime.Fail(opts,
+                        CliRuntime.IsOptionToken(rest[0])
+                            ? $"Unknown option '{rest[0]}' for '--selftest'. Usage: --selftest [--json]"
+                            : $"Unexpected argument '{rest[0]}' for '--selftest'. Usage: --selftest [--json]", 2);
+                    return true;
+                }
                 exitCode = RunSelfTest(opts);
                 return true;
 
@@ -82,6 +93,13 @@ internal static class LegacyFlagCompat
     {
         if (rest.Length < 2)
             return CliRuntime.Fail(opts, "Usage: --romsave <rom> <out>", 1);
+        if (rest.Length > 2)
+        {
+            return CliRuntime.Fail(opts,
+                CliRuntime.IsOptionToken(rest[2])
+                    ? $"Unknown option '{rest[2]}' for '--romsave'. Usage: --romsave <rom> <out>"
+                    : $"Unexpected argument '{rest[2]}' for '--romsave'. Usage: --romsave <rom> <out>", 2);
+        }
 
         var fw = CliRuntime.LoadFirmware(rest[0]);
         if (fw.Image == null)

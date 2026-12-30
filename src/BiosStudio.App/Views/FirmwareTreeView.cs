@@ -678,7 +678,9 @@ public sealed class FirmwareTreeView : UserControl
         };
         if (dlg.ShowDialog(this) != DialogResult.OK) return;
 
-        File.WriteAllBytes(dlg.FileName, data);
+        if (!UiSafe.TryRun(this, StatusMessage, "Extract failed: ", "Extract Error",
+                $"Could not write '{Path.GetFileName(dlg.FileName)}':", () => File.WriteAllBytes(dlg.FileName, data)))
+            return;
         StatusMessage?.Invoke($"Extracted {data.Length:N0} bytes from '{_selectedNode.Name}' to {Path.GetFileName(dlg.FileName)}.");
     }
 
@@ -693,7 +695,9 @@ public sealed class FirmwareTreeView : UserControl
         };
         if (dlg.ShowDialog(this) != DialogResult.OK) return;
 
-        byte[] newBytes = File.ReadAllBytes(dlg.FileName);
+        if (!UiSafe.TryRun(this, StatusMessage, "Replace failed: ", "Replace Error",
+                $"Could not read '{Path.GetFileName(dlg.FileName)}':", () => File.ReadAllBytes(dlg.FileName), out byte[] newBytes))
+            return;
         byte[] prevBytes = _session.Image.ReadNodePayload(_selectedNode, decompressed: true) ?? Array.Empty<byte>();
 
         PatchOperation op;
@@ -762,7 +766,9 @@ public sealed class FirmwareTreeView : UserControl
                 InitialDirectory = DialogDir.Pick(),
             };
             if (ldlg.ShowDialog(this) != DialogResult.OK) return;
-            byte[] moduleBytes = File.ReadAllBytes(ldlg.FileName);
+            if (!UiSafe.TryRun(this, StatusMessage, "Insert failed: ", "Insert Error",
+                    $"Could not read '{Path.GetFileName(ldlg.FileName)}':", () => File.ReadAllBytes(ldlg.FileName), out byte[] moduleBytes))
+                return;
             _session.QueueOperation(new PatchOperation
             {
                 Kind = PatchOperationKind.InsertNode,
@@ -1039,8 +1045,11 @@ public sealed class FirmwareTreeView : UserControl
                     InitialDirectory = DialogDir.Pick(),
                 };
                 if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                if (!UiSafe.TryRun(this, null, "", "Open File Error",
+                        $"Could not read '{Path.GetFileName(dlg.FileName)}':", () => File.ReadAllBytes(dlg.FileName), out byte[] payload))
+                    return;
                 _txtFile.Text = dlg.FileName;
-                _payloadBytes = File.ReadAllBytes(dlg.FileName);
+                _payloadBytes = payload;
                 string ext = Path.GetExtension(dlg.FileName).ToLowerInvariant();
                 if (ext == ".ffs") _cmbMode.SelectedIndex = 2;
                 else if (ext == ".efi") _cmbMode.SelectedIndex = 0;

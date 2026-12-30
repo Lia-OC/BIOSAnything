@@ -16,10 +16,17 @@ namespace BiosStudio.Engines.Uefi.Recipes;
 ///     terms can never be true — the items show up on locked CPUs too.
 ///  2. Setup PE32: the code that clamps the Setup "BCLK Frequency" value after reading
 ///     MSR 0x194 (FLEX_RATIO) uses a 102.9375 MHz ceiling (0x0FB4FF in 10 kHz units); it is raised
-///     to 150 MHz (0x16E360).
+///     to 150 MHz (0x16E360). Two compiled forms exist: the AQUA 1.40-1.60 "mov eax,imm32 + shr/and/cmp
+///     tail" form and the newer Z490 AQUA 1.90+/Taichi/Steel Legend/Extreme4 "cmp dword [r8+disp], threshold;
+///     jb; mov dword [r8+disp], ceiling" form (both immediates are patched: compare -> 0x16E361,
+///     store -> 0x16E360).
 ///  3. FSP-M UPD defaults: the ASRock "CMLUPD_M" template bytes 0x1E2 (1 -> 0) and 0x1F0 (0 -> 1).
 ///  4. FspInitPreMem: the two "movzx eax, byte [edi+0x1E2/0x1F0]" reads that map those template
 ///     fields into a UPD flag dword (bit1 / bit19) are replaced with MOV EAX,0 / MOV EAX,1.
+///
+/// Gate: the image must carry the ASRock vendor string AND a positive Z490 / Comet Lake identity
+/// (the "$CMLFSP$" FSP marker or a "Z490" board string). ASRock Z390 (CFL), Z590 (RKL) and Z97
+/// images are rejected even though they share the BCLK condition layout.
 ///
 /// Hardware notes (no firmware change can replace them): the board has an external SMBus clock
 /// generator; program CPU BCLK at SMBus 0x2D/0x2E and PCIe BCLK at 0x36/0x37 from the OS, raising
@@ -45,6 +52,8 @@ public sealed class AsrockZ490BclkUnlockRecipe : IModRecipe
 
     private static readonly byte[] UpdTemplateMarker = Encoding.ASCII.GetBytes("CMLUPD_M");
     private static readonly byte[] AsrockMarker = Encoding.ASCII.GetBytes("ASRock");
+    private static readonly byte[] CmlFspMarker = Encoding.ASCII.GetBytes("$CMLFSP$");
+    private static readonly byte[] Z490BoardMarker = Encoding.ASCII.GetBytes("Z490");
 
     public string Id => "uefi.asrock-z490-bclk-unlock";
     public string Name => "ASRock Z490 BCLK Unlock (hidden BCLK items + 150 MHz clamp)";
@@ -77,16 +86,25 @@ public sealed class AsrockZ490BclkUnlockRecipe : IModRecipe
     private sealed class Scan
     {
         public bool Asrock;
+        public bool CometLakeIdentity;
         public int IfrScopes;
         public int IfrSuppressed;
         public int IfrGrayed;
         public int IfrOperands;
+        public int IfrAlreadyDead;
         public bool ClampFound;
+        public int ClampEdits;
+        public bool ClampIsPair;
         public uint ClampOld;
+        public bool ClampAt150;
         public bool FspTemplateFound;
+        public bool TemplateEdit1E2;
+        public bool TemplateEdit1F0;
         public bool FspInitFound;
+        public int FspInitEdits;
         public readonly List<BlobEditPlan> BlobEdits = new();
         public readonly List<RawEditPlan> RawEdits = new();
+        public int TemplateEdits => (TemplateEdit1E2 ? 1 : 0) + (TemplateEdit1F0 ? 1 : 0);
         public int TotalEdits => BlobEdits.Count + RawEdits.Count;
     }
 
@@ -105,7 +123,7 @@ public sealed class AsrockZ490BclkUnlockRecipe : IModRecipe
         cleaned.Contains("BCLK", StringComparison.OrdinalIgnoreCase) &&
         cleaned.Contains("Frequency", StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>Postfix (EqIdVal / And / Or) expression → the leaves whose comparison must be made impossible so the
+    /// <summary>Postfix (EqIdVal / And / Or) expression -> the leaves whose comparison must be made impossible so the
     /// whole expression can never be true (And: falsify one side, Or: falsify both sides). Null when unsupported.</summary>
     private static List<IfrOp>? MakeFalseLeaves(List<IfrOp> expr)
     {
@@ -143,11 +161,109 @@ public sealed class AsrockZ490BclkUnlockRecipe : IModRecipe
         return -1;
     }
 
+    // ------------------------------------------------------------------ clamp recognisers
+
+    /// <summary>Form A (AQUA 1.40-1.60, Z490 Pro4 1.50): <c>B8 imm32</c> followed by the
+    /// <c>shr rdi,0x11; and dil,7; cmp dil,7</c> tail, with an <c>rdmsr 0x194</c> in the preceding 40 bytes.</summary>
+    private static bool TryScanClampFormA(byte[] blob, Scan s)
+    {
+        for (int i = 0; i + 5 + ClampTail.Length <= blob.Length; i++)
+        {
+            if (blob[i] != 0xB8) continue;
+            if (!blob.AsSpan(i + 5, ClampTail.Length).SequenceEqual(ClampTail)) continue;
+            bool rdmsrPre = false;
+            for (int j = Math.Max(0, i - 40); j + Rdmsr194.Length <= i; j++)
+                if (blob.AsSpan(j, Rdmsr194.Length).SequenceEqual(Rdmsr194)) { rdmsrPre = true; break; }
+            if (!rdmsrPre) continue;
+
+            uint imm = BinaryPrimitives.ReadUInt32LittleEndian(blob.AsSpan(i + 1, 4));
+            if (imm < 0x10000 || imm > 0x400000) continue; // plausible 10 kHz-units ceiling (6.5..400 MHz)
+            s.ClampFound = true;
+            s.ClampOld = imm;
+            s.ClampAt150 = imm == ClampNew;
+            if (imm != ClampNew)
+            {
+                s.ClampEdits++;
+                s.BlobEdits.Add(new BlobEditPlan
+                {
+                    Offset = i + 1,
+                    New = BitConverter.GetBytes(ClampNew),
+                    Description = $"Setup PE32: BCLK clamp {imm / 10000.0:0.####} -> 150 MHz (MSR 0x194 FLEX_RATIO gate)",
+                });
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>Form C (Z490 AQUA 1.90/2.10, Z490 Taichi 1.90, Steel Legend 1.90, Extreme4 1.70):
+    /// <c>41 81 B8 disp32 cmpImm32</c> (cmp dword [r8+disp], ceiling+1) ... <c>41 C7 80 disp32 storeImm32</c>
+    /// (mov dword [r8+disp], ceiling) within 32 bytes, after an <c>rdmsr 0x194</c>. Both immediates are patched:
+    /// compare -> <c>ClampNew + 1</c>, store -> <c>ClampNew</c>.</summary>
+    private static bool TryScanClampFormC(byte[] blob, Scan s)
+    {
+        for (int i = 0; i + 11 <= blob.Length; i++)
+        {
+            if (blob[i] != 0x41 || blob[i + 1] != 0x81 || blob[i + 2] != 0xB8) continue;
+            uint cmpImm = BinaryPrimitives.ReadUInt32LittleEndian(blob.AsSpan(i + 7, 4));
+            if (cmpImm < 0x10001 || cmpImm > 0x400001) continue;
+
+            bool rdmsrPre = false;
+            for (int j = Math.Max(0, i - 64); j + Rdmsr194.Length <= i; j++)
+                if (blob.AsSpan(j, Rdmsr194.Length).SequenceEqual(Rdmsr194)) { rdmsrPre = true; break; }
+            if (!rdmsrPre) continue;
+
+            uint disp = BinaryPrimitives.ReadUInt32LittleEndian(blob.AsSpan(i + 3, 4));
+            int movIdx = -1;
+            int movEnd = Math.Min(blob.Length, i + 32);
+            for (int k = i + 11; k + 11 <= movEnd; k++)
+            {
+                if (blob[k] != 0x41 || blob[k + 1] != 0xC7 || blob[k + 2] != 0x80) continue;
+                if (BinaryPrimitives.ReadUInt32LittleEndian(blob.AsSpan(k + 3, 4)) == disp) { movIdx = k; break; }
+            }
+            if (movIdx < 0) continue;
+
+            uint storeImm = BinaryPrimitives.ReadUInt32LittleEndian(blob.AsSpan(movIdx + 7, 4));
+            if (storeImm < 0x10000 || storeImm > 0x400000) continue;
+            if (storeImm + 1 != cmpImm) continue; // the compare is the (ceiling + 1) threshold
+
+            s.ClampFound = true;
+            s.ClampIsPair = true;
+            s.ClampOld = storeImm;
+            s.ClampAt150 = storeImm == ClampNew && cmpImm == ClampNew + 1;
+            if (storeImm != ClampNew)
+            {
+                s.ClampEdits++;
+                s.BlobEdits.Add(new BlobEditPlan
+                {
+                    Offset = movIdx + 7,
+                    New = BitConverter.GetBytes(ClampNew),
+                    Description = $"Setup PE32: BCLK clamp store [r8+0x{disp:X}] {storeImm / 10000.0:0.####} -> 150 MHz (MSR 0x194 FLEX_RATIO gate)",
+                });
+            }
+            if (cmpImm != ClampNew + 1)
+            {
+                s.ClampEdits++;
+                s.BlobEdits.Add(new BlobEditPlan
+                {
+                    Offset = i + 7,
+                    New = BitConverter.GetBytes(ClampNew + 1),
+                    Description = $"Setup PE32: BCLK clamp compare [r8+0x{disp:X}] {cmpImm / 10000.0:0.####} -> 150 MHz threshold (MSR 0x194 FLEX_RATIO gate)",
+                });
+            }
+            return true;
+        }
+        return false;
+    }
+
+    // ------------------------------------------------------------------ scan
+
     private static Scan ScanImage(IFirmwareImage image, UefiSetupModel setup)
     {
         var s = new Scan();
         byte[] raw = image.RawBytes;
         s.Asrock = FindBytes(raw, AsrockMarker) >= 0;
+        s.CometLakeIdentity = FindBytes(raw, CmlFspMarker) >= 0 || FindBytes(raw, Z490BoardMarker) >= 0;
 
         byte[] blob = setup.GetSetupBlobSnapshot();
 
@@ -187,13 +303,18 @@ public sealed class AsrockZ490BclkUnlockRecipe : IModRecipe
                     if (valOff + 2 > blob.Length) continue;
                     ushort qid = BinaryPrimitives.ReadUInt16LittleEndian(blob.AsSpan(leaf.DataOff, 2));
                     ushort oldVal = BinaryPrimitives.ReadUInt16LittleEndian(blob.AsSpan(valOff, 2));
-                    if (oldVal == 0xFFFF) continue;
 
                     // The comparison value is only impossible when the referenced helper field is narrower than 16 bits.
                     var helper = setup.AllQuestions.FirstOrDefault(x => x.QuestionId == qid);
                     bool narrow = helper != null &&
                                   ((helper.VarRef?.BitWidth ?? 16) <= 8 || (helper.MaxValue ?? 0xFFFF) <= 255);
                     if (!narrow) continue;
+
+                    if (oldVal == 0xFFFF)
+                    {
+                        if (seenValOffsets.Add(valOff)) s.IfrAlreadyDead++;
+                        continue;
+                    }
                     if (!seenValOffsets.Add(valOff)) { scopeEdited = true; continue; }
 
                     s.BlobEdits.Add(new BlobEditPlan
@@ -213,31 +334,9 @@ public sealed class AsrockZ490BclkUnlockRecipe : IModRecipe
         }
         s.IfrOperands = s.BlobEdits.Count;
 
-        // 2) Setup PE32: the MSR 0x194 FLEX_RATIO-gated BCLK clamp immediate.
-        for (int i = 0; i + 5 + ClampTail.Length <= blob.Length; i++)
-        {
-            if (blob[i] != 0xB8) continue;
-            if (!blob.AsSpan(i + 5, ClampTail.Length).SequenceEqual(ClampTail)) continue;
-            bool rdmsrPre = false;
-            for (int j = Math.Max(0, i - 40); j + Rdmsr194.Length <= i; j++)
-                if (blob.AsSpan(j, Rdmsr194.Length).SequenceEqual(Rdmsr194)) { rdmsrPre = true; break; }
-            if (!rdmsrPre) continue;
-
-            uint imm = BinaryPrimitives.ReadUInt32LittleEndian(blob.AsSpan(i + 1, 4));
-            if (imm < 0x10000 || imm > 0x400000) continue; // plausible 10 kHz-units ceiling (6.5..400 MHz)
-            s.ClampFound = true;
-            s.ClampOld = imm;
-            if (imm != ClampNew)
-            {
-                s.BlobEdits.Add(new BlobEditPlan
-                {
-                    Offset = i + 1,
-                    New = BitConverter.GetBytes(ClampNew),
-                    Description = $"Setup PE32: BCLK clamp {imm / 10000.0:0.####} -> 150 MHz (MSR 0x194 FLEX_RATIO gate)",
-                });
-            }
-            break;
-        }
+        // 2) Setup PE32: the MSR 0x194 FLEX_RATIO-gated BCLK clamp immediate(s) - two compiled forms.
+        if (!TryScanClampFormA(blob, s))
+            TryScanClampFormC(blob, s);
 
         // 3) FSP-M UPD defaults template ("CMLUPD_M") — byte 0x1E2 -> 0, byte 0x1F0 -> 1.
         int hit = FindBytes(raw, UpdTemplateMarker);
@@ -249,17 +348,23 @@ public sealed class AsrockZ490BclkUnlockRecipe : IModRecipe
             {
                 s.FspTemplateFound = true;
                 if (b1 != 0x00)
+                {
+                    s.TemplateEdit1E2 = true;
                     s.RawEdits.Add(new RawEditPlan
                     {
                         Offset = hit + 0x1E2, Old = new[] { b1 }, New = new byte[] { 0x00 },
                         Description = "CMLUPD_M FSP-M UPD template byte 0x1E2 -> 0",
                     });
+                }
                 if (b2 != 0x01)
+                {
+                    s.TemplateEdit1F0 = true;
                     s.RawEdits.Add(new RawEditPlan
                     {
                         Offset = hit + 0x1F0, Old = new[] { b2 }, New = new byte[] { 0x01 },
                         Description = "CMLUPD_M FSP-M UPD template byte 0x1F0 -> 1",
                     });
+                }
             }
         }
 
@@ -269,6 +374,7 @@ public sealed class AsrockZ490BclkUnlockRecipe : IModRecipe
         if (h1 >= 0)
         {
             s.FspInitFound = true;
+            s.FspInitEdits++;
             s.RawEdits.Add(new RawEditPlan
             {
                 Offset = h1, Old = FspInitPat1[..7], New = FspInitNew1,
@@ -278,6 +384,7 @@ public sealed class AsrockZ490BclkUnlockRecipe : IModRecipe
         if (h2 >= 0)
         {
             s.FspInitFound = true;
+            s.FspInitEdits++;
             s.RawEdits.Add(new RawEditPlan
             {
                 Offset = h2, Old = FspInitPat2[..7], New = FspInitNew2,
@@ -287,6 +394,48 @@ public sealed class AsrockZ490BclkUnlockRecipe : IModRecipe
 
         return s;
     }
+
+    // ------------------------------------------------------------------ messages
+
+    private static string TemplateSummary(Scan s)
+    {
+        if (s.TemplateEdit1E2 && s.TemplateEdit1F0) return "0x1E2 -> 0, 0x1F0 -> 1";
+        if (s.TemplateEdit1E2) return "0x1E2 -> 0";
+        if (s.TemplateEdit1F0) return "0x1F0 -> 1";
+        return "";
+    }
+
+    private static string BuildAlreadyMessage(Scan s)
+    {
+        bool anyEvidence = s.IfrAlreadyDead > 0 || s.ClampFound || s.FspTemplateFound;
+        if (!anyEvidence)
+            return "No ASRock Z490 BCLK unlock pattern found (BCLK condition scopes: 0, MSR 0x194 clamp pattern: missing).";
+
+        var parts = new List<string>();
+        if (s.IfrAlreadyDead > 0)
+            parts.Add($"{s.IfrAlreadyDead} IFR EqIdVal operand(s) already 0xFFFF");
+        if (s.ClampFound)
+            parts.Add(s.ClampAt150
+                ? "MSR 0x194 clamp already at 150 MHz"
+                : $"MSR 0x194 clamp at {s.ClampOld / 10000.0:0.####} MHz");
+        else
+            parts.Add("MSR 0x194 clamp pattern not found - BCLK ceiling stays at the stock value");
+        if (s.FspTemplateFound)
+            parts.Add(s.TemplateEdits == 0
+                ? "FSP-M UPD template already at target"
+                : "FSP-M UPD template");
+
+        return "ASRock Z490 BCLK unlock already applied: " + string.Join("; ", parts) +
+               (s.ClampFound && s.ClampAt150 && s.TemplateEdits == 0 ? " - nothing to change." : ".");
+    }
+
+    private static string MissingClampWarning =>
+        "MSR 0x194 BCLK clamp pattern not found - the firmware BCLK ceiling stays at the stock value; " +
+        "only the IFR / FSP-M UPD edits are applied.";
+
+    private static string TemplateOnlyWarning =>
+        "FspInitPreMem BCLK bit-forcing pattern not found - only the CMLUPD_M template byte(s) are changed " +
+        "(template-only FSP-M edit on this build).";
 
     // ------------------------------------------------------------------ recipe contract
 
@@ -300,46 +449,75 @@ public sealed class AsrockZ490BclkUnlockRecipe : IModRecipe
             return new ModRecipePreview
             {
                 IsApplicable = false,
-                Summary = "ASRock firmware not detected (vendor string missing) — this recipe targets the ASRock Z490 " +
+                Summary = "ASRock firmware not detected (vendor string missing) - this recipe targets the ASRock Z490 " +
                           "(AQUA-class) AMI Aptio V BCLK unlock layout.",
             };
-        if (s.TotalEdits == 0)
+        if (!s.CometLakeIdentity)
             return new ModRecipePreview
             {
                 IsApplicable = false,
-                Summary = !s.ClampFound && s.IfrScopes == 0
-                    ? $"No ASRock Z490 BCLK unlock pattern found (BCLK condition scopes: {s.IfrScopes}, MSR 0x194 clamp pattern: missing)."
-                    : "BCLK items are already unlocked and the clamp is already at 150 MHz — nothing to change.",
+                Summary = "ASRock firmware detected, but no Z490 / Comet Lake identity ($CMLFSP$ FSP marker or Z490 board " +
+                          "string) - this recipe targets ASRock Z490 (AQUA-class) AMI Aptio V BCLK layouts only; " +
+                          "Z390 / Z590 / Z97 and other generations are not supported.",
             };
+        if (s.TotalEdits == 0)
+            return new ModRecipePreview { IsApplicable = false, Summary = BuildAlreadyMessage(s) };
+
+        var summaryParts = new List<string>
+        {
+            $"ASRock Z490 BCLK unlock: {s.IfrScopes} IFR scope(s) neutralised ({s.IfrSuppressed} SuppressIf, " +
+            $"{s.IfrGrayed} GrayOutIf; {s.IfrOperands} EqIdVal operand(s) -> 0xFFFF)",
+        };
+        if (s.ClampFound)
+            summaryParts.Add($"clamp {s.ClampOld / 10000.0:0.####} -> 150 MHz");
+        if (s.TemplateEdits > 0)
+            summaryParts.Add($"FSP-M UPD template {TemplateSummary(s)}");
+        if (s.FspInitFound)
+            summaryParts.Add($"FspInitPreMem bit forcing ({s.FspInitEdits} site(s))");
 
         var p = new ModRecipePreview
         {
             IsApplicable = true,
             RiskLevel = SecuritySeverity.Warning,
-            Summary = $"ASRock Z490 BCLK unlock: {s.IfrScopes} IFR scope(s) neutralised ({s.IfrSuppressed} SuppressIf, " +
-                      $"{s.IfrGrayed} GrayOutIf; {s.IfrOperands} EqIdVal operand(s) -> 0xFFFF)" +
-                      (s.ClampFound ? $", clamp {s.ClampOld / 10000.0:0.####} -> 150 MHz" : "") +
-                      (s.FspTemplateFound || s.FspInitFound ? ", FSP-M UPD BCLK bits lifted" : "") + ".",
+            Summary = string.Join(", ", summaryParts) + ".",
         };
         if (s.IfrScopes > 0)
             p.PlannedSteps.Add($"IFR: rewrite {s.IfrOperands} EqIdVal operand(s) to 0xFFFF in {s.IfrScopes} " +
                                $"SuppressIf/GrayOutIf scope(s) gating the BCLK Frequency / BCLK PCIE/DMI Frequency items " +
                                $"(the blocking terms can never be true, so locked CPUs see the items).");
-        if (s.ClampFound)
-            p.PlannedSteps.Add($"Setup PE32: BCLK clamp immediate {s.ClampOld:X} -> {ClampNew:X} " +
-                               $"({s.ClampOld / 10000.0:0.####} -> 150 MHz).");
-        if (s.FspTemplateFound)
-            p.PlannedSteps.Add("FSP-M UPD defaults: CMLUPD_M template byte 0x1E2 -> 0, byte 0x1F0 -> 1.");
+        if (s.ClampEdits > 0)
+        {
+            if (s.ClampIsPair)
+                p.PlannedSteps.Add($"Setup PE32: BCLK clamp compare immediate {s.ClampOld + 1:X} -> {ClampNew + 1:X} " +
+                                   $"and store immediate {s.ClampOld:X} -> {ClampNew:X} " +
+                                   $"({s.ClampOld / 10000.0:0.####} -> 150 MHz).");
+            else
+                p.PlannedSteps.Add($"Setup PE32: BCLK clamp immediate {s.ClampOld:X} -> {ClampNew:X} " +
+                                   $"({s.ClampOld / 10000.0:0.####} -> 150 MHz).");
+        }
+        if (s.TemplateEdits > 0)
+        {
+            string bytes = s.TemplateEdit1E2 && s.TemplateEdit1F0
+                ? "byte 0x1E2 -> 0, byte 0x1F0 -> 1"
+                : s.TemplateEdit1E2
+                    ? "byte 0x1E2 -> 0"
+                    : "byte 0x1F0 -> 1";
+            p.PlannedSteps.Add($"FSP-M UPD defaults: CMLUPD_M template {bytes}.");
+        }
         if (s.FspInitFound)
             p.PlannedSteps.Add("FspInitPreMem: force the UPD flag dword bit1 = 0 and bit19 = 1 (MOV EAX,imm + NOPs).");
 
         p.Warnings.Add("BCLK OC needs the board's external SMBus clock generator: program CPU BCLK (SMBus 0x2D/0x2E) and " +
-                       "PCIe BCLK (0x36/0x37) from the OS with an SMBus tool and raise both together — PCIe BCLK is the " +
+                       "PCIe BCLK (0x36/0x37) from the OS with an SMBus tool and raise both together - PCIe BCLK is the " +
                        "limiting side; unbuffered clock-gen writes are needed.");
         p.Warnings.Add("Flash via the board's USB BIOS Flashback (FAT32 stick, file named creative.rom, Flashback port); " +
                        "keep the official BIOS for recovery.");
-        p.Warnings.Add("Only boards with the external clock generator can go past the UEFI limit — boards without it " +
+        p.Warnings.Add("Only boards with the external clock generator can go past the UEFI limit - boards without it " +
                        "(e.g. Z590 OC Formula) still halt near 102.75 MHz.");
+        if (!s.ClampFound)
+            p.Warnings.Add(MissingClampWarning);
+        if (s.TemplateEdits > 0 && !s.FspInitFound)
+            p.Warnings.Add(TemplateOnlyWarning);
         return p;
     }
 
@@ -351,13 +529,18 @@ public sealed class AsrockZ490BclkUnlockRecipe : IModRecipe
         var s = ScanImage(image, setup);
         if (!s.Asrock)
             return new ModRecipeResult { Success = false, Error = "ASRock vendor string not found in the image." };
+        if (!s.CometLakeIdentity)
+            return new ModRecipeResult
+            {
+                Success = false,
+                Error = "ASRock firmware detected but no Z490 / Comet Lake identity ($CMLFSP$ or Z490 board string) - " +
+                        "refusing to edit a non-Z490 ASRock image.",
+            };
         if (s.TotalEdits == 0)
             return new ModRecipeResult
             {
                 Success = false,
-                Error = !s.ClampFound && s.IfrScopes == 0
-                    ? $"No ASRock Z490 BCLK unlock pattern found (scopes={s.IfrScopes}, clamp={s.ClampFound})."
-                    : "BCLK items already unlocked; nothing to change.",
+                Error = BuildAlreadyMessage(s),
             };
 
         foreach (var e in s.BlobEdits)
@@ -386,17 +569,20 @@ public sealed class AsrockZ490BclkUnlockRecipe : IModRecipe
             });
         }
 
-        return new ModRecipeResult
+        var result = new ModRecipeResult
         {
             Success = !plan.IsEmpty,
             Error = plan.IsEmpty ? "BCLK unlock produced no patch operation." : null,
             Summary = $"Planned {plan.Operations.Count} operation(s): {s.BlobEdits.Count} Setup-blob edit(s) " +
-                      $"(IFR operands + clamp) and {s.RawEdits.Count} raw image edit(s) (FSP-M UPD template / FspInitPreMem).",
+                      $"(IFR operands: {s.IfrOperands}, clamp: {s.ClampEdits}) and {s.RawEdits.Count} raw image edit(s) " +
+                      $"(FSP-M UPD template: {s.TemplateEdits}, FspInitPreMem: {s.FspInitEdits}).",
             Plan = plan,
-            Warnings =
-            {
-                "After flashing, raise CPU and PCIe BCLK together over SMBus (CPU 0x2D/0x2E, PCIe 0x36/0x37); keep the official BIOS for USB Flashback recovery.",
-            },
         };
+        result.Warnings.Add("After flashing, raise CPU and PCIe BCLK together over SMBus (CPU 0x2D/0x2E, PCIe 0x36/0x37); keep the official BIOS for USB Flashback recovery.");
+        if (!s.ClampFound)
+            result.Warnings.Add(MissingClampWarning);
+        if (s.TemplateEdits > 0 && !s.FspInitFound)
+            result.Warnings.Add(TemplateOnlyWarning);
+        return result;
     }
 }

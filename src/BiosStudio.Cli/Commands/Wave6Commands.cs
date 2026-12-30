@@ -92,11 +92,19 @@ internal static class Wave6Commands
             {
                 if (i + 1 >= args.Length)
                     return CliRuntime.Fail(opts, $"{tok} requires a patch rule string. Usage: patch <rom> <patches.txt|pack-id> [out] [--dry-run] [-p \"<inline-rule>\"] [--force] [--json]", 2);
-                inlineRules.Add(args[++i]);
+                // QC fix 2026-12-30 (F27): an empty inline rule used to become a success no-op that still reported
+                // an outputPath while writing nothing.
+                string ruleText = args[++i];
+                if (string.IsNullOrWhiteSpace(ruleText))
+                    return CliRuntime.Fail(opts, $"{tok} requires a non-empty patch rule string. Usage: patch <rom> <patches.txt|pack-id> [out] [--dry-run] [-p \"<inline-rule>\"] [--force] [--json]", 2);
+                inlineRules.Add(ruleText);
             }
             else if (tok.StartsWith("--patch=", StringComparison.OrdinalIgnoreCase))
             {
-                inlineRules.Add(tok[8..]);
+                string ruleText = tok[8..];
+                if (string.IsNullOrWhiteSpace(ruleText))
+                    return CliRuntime.Fail(opts, "--patch= requires a non-empty patch rule string. Usage: patch <rom> <patches.txt|pack-id> [out] [--dry-run] [-p \"<inline-rule>\"] [--force] [--json]", 2);
+                inlineRules.Add(ruleText);
             }
             else if (CliRuntime.IsOptionToken(tok))
             {
@@ -204,6 +212,9 @@ internal static class Wave6Commands
             foreach (var e in parseErrors) Console.Error.WriteLine($"[PARSE ERROR] {e}");
             if (rules.Count == 0) return CliRuntime.Fail(opts, "patch spec produced no valid rules.", 1);
         }
+        // QC fix 2026-12-30 (F27): inline rule text that parses to zero rules must be a refusal, not a success no-op.
+        if (inlineRules.Count > 0 && rules.Count == 0)
+            return CliRuntime.Fail(opts, "inline patch rule(s) produced no valid rules.", 2);
 
         var fw = CliRuntime.LoadFirmware(romPath);
         if (fw.Image == null)
@@ -309,6 +320,8 @@ internal static class Wave6Commands
                     summary.Errors,
                     Guard = guard,
                     GuardBlocked = guardBlocked,
+                    // QC fix 2026-12-30 (F22): non-zero --json exits carry exitCode.
+                    ExitCode = guardBlocked ? 2 : summary.Errors.Count > 0 ? 1 : 0,
                 });
             }
             else
@@ -342,6 +355,8 @@ internal static class Wave6Commands
                     summary.TotalRules,
                     NoOp = true,
                     OutputPath = outPath,
+                    // QC fix 2026-12-30 (F27): label the no-op clearly — no output file is written on 0 hits.
+                    OutputWritten = false,
                 });
             }
             else

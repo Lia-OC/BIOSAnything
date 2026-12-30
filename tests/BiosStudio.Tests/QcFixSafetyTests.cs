@@ -703,9 +703,10 @@ public sealed class QcFixSafetyTests
             File.WriteAllBytes(romPath, rom);
 
             var (code, _, err) = InvokeCli("recipes", romPath, "apply", "uefi.fast-boot-disable", Path.Combine(dir, "o.rom"), "--param", "Mode=Applyy", "--yes");
-            // fast-boot-disable may not be applicable on the synthetic ROM (exit 1 for "No ... option found"); the
-            // parameter error must be reported first and must never reach a rebuild/write.
-            Assert.Equal(1, code);
+            // fast-boot-disable may not be applicable on the synthetic ROM; the parameter error must be reported first
+            // and must never reach a rebuild/write. QC fix 2026-12-30 (F24): out-of-AllowedValues --param values are
+            // refused by the CLI with exit 2 (invalid option/value) before the recipe runs.
+            Assert.Equal(2, code);
             Assert.Contains("invalid value 'Applyy' for parameter 'Mode'", err);
             Assert.False(File.Exists(Path.Combine(dir, "o.rom")));
         }

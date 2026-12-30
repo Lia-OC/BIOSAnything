@@ -49,7 +49,7 @@ public sealed class Ami8SetupRecordEditRecipe : IParameterizedModRecipe
             "Blank = every restricted record (cfg low nibble 2/3). Required when Cfg is given."),
         new ModRecipeParameter(
             "Cfg",
-            "Explicit cfg byte (hex, e.g. 0x81 / 0xC1; bit 7 must stay set)",
+            "Explicit cfg byte (hex, e.g. 0x81 / 0xC1; bit 7 must stay set; must keep the record shape)",
             "",
             null,
             "Blank = UnlockOnly: set the access tier of the selected record(s) to User (low nibble -> 1)."),
@@ -231,6 +231,16 @@ public sealed class Ami8SetupRecordEditRecipe : IParameterizedModRecipe
                     continue;
                 }
                 newCfg = explicitCfg.Value;
+                // QC F8: validate the NEW cfg against the record's documented shape (not just the old one). Accepting e.g.
+                // 0x8F on an inline enum or 0x81 on a choice/numeric record made the parser drop the item on reload.
+                if (!AmiLegacySetupModel.IsCfgValidForRecord(record.RecordKind, newCfg))
+                {
+                    string kind = record.RecordKind == Ami8SetupRecordKind.Enum ? "inline-enum" : "choice/numeric";
+                    error = $"Cfg 0x{newCfg:X2} does not match the AMIBIOS8 Module 0x1B {kind} record '{record.Prompt}' " +
+                            $"(0x1B+0x{record.RecordOffset:X5}, cfg 0x{record.Cfg:X2}): " +
+                            $"{AmiLegacySetupModel.DescribeCfgShapeRequirement(record.RecordKind)}. Refusing.";
+                    return false;
+                }
                 if (newCfg == record.Cfg) continue;
             }
             else
@@ -262,9 +272,7 @@ public sealed class Ami8SetupRecordEditRecipe : IParameterizedModRecipe
     }
 
     private static bool IsDocumentedShape(Ami8SetupRecord record) =>
-        record.RecordKind == Ami8SetupRecordKind.Enum
-            ? (record.Cfg & 0x80) != 0
-            : (record.Cfg & 0xF0) == 0xC0 && (record.Cfg & 0x0F) <= 0x05;
+        AmiLegacySetupModel.IsCfgValidForRecord(record.RecordKind, record.Cfg);
 
     private static bool MatchesItem(Ami8SetupRecord record, string item)
     {

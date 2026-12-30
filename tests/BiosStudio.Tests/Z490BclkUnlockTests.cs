@@ -146,6 +146,9 @@ public sealed class Z490BclkUnlockTests
         var raw = new byte[0x400];
         for (int i = 0; i < raw.Length; i++) raw[i] = 0xCC;
         if (asrock) Encoding.ASCII.GetBytes("ASRock").CopyTo(raw, 0);
+        // Positive Z490 / Comet Lake identity gate (the recipe rejects ASRock Z390/Z590/Z97 images).
+        Encoding.ASCII.GetBytes("$CMLFSP$").CopyTo(raw, 0x20);
+        Encoding.ASCII.GetBytes("Z490").CopyTo(raw, 0x30);
         if (includeFsp)
         {
             FspInitPat1.CopyTo(raw, 0x100);

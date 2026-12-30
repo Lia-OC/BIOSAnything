@@ -438,6 +438,10 @@ public sealed class AmiLegacyImage : IFirmwareImage
                         return BuildResult.Fail($"AMIBIOS module '{op.TargetNodeId}' not found for deletion.");
                     if (AmiLegacyModuleCatalog.Describe(target.ModuleId).IsCoreSizeLocked && !plan.AllowProtectedRangeOverride)
                         return BuildResult.Fail($"Refusing to delete core AMIBIOS module '{target.NodeId}' (0x{target.ModuleId:X2}) without override.");
+                    // QC F1: [FIXED] (flags 0x10/0x40) modules are addressed by absolute offset; deleting one is only
+                    // possible with an explicit protected-range override.
+                    if (target.IsFixedAddress && !plan.AllowProtectedRangeOverride)
+                        return BuildResult.Fail($"Refusing to delete fixed-address AMIBIOS module '{target.NodeId}' (0x{target.ModuleId:X2}) without override.");
                     workingMods.Remove(target);
                     break;
                 }
@@ -485,8 +489,10 @@ public sealed class AmiLegacyImage : IFirmwareImage
             foreach (var mod in workingMods)
             {
                 if (!mod.IsModified) continue;
-                // Fill entire allocated slot with 0xFF (any shrunk tail bytes cleanly erased to 0xFF, matching P5E3PRO)
-                int clearLen = Math.Min(mod.AllocatedSlotLength, _bootBlockOffset - mod.RomOffset);
+                // QC F4: clear only the module's own stock footprint (Header + original alloc payload), never the whole
+                // AllocatedSlotLength — that slot is the distance to the NEXT module/boundary and can span erased gaps or
+                // unowned firmware blocks (e.g. P5Q module 0x80's 51,748-byte block at 0x1C0000) that must stay stock.
+                int clearLen = Math.Min(GetStockFootprint(mod), _bootBlockOffset - mod.RomOffset);
                 if (clearLen > 0)
                     rebuilt.AsSpan(mod.RomOffset, clearLen).Fill(0xFF);
                 WriteAmiModuleAt(rebuilt, mod, mod.RomOffset, mod.NextModuleAddr);
@@ -520,16 +526,38 @@ public sealed class AmiLegacyImage : IFirmwareImage
             foreach (var mod in workingMods)
             {
                 int needed = mod.HeaderLength + GetOnDiskPayloadLength(mod);
-                bool hasOriginalSlot = mod.RomOffset >= 0 && mod.AllocatedSlotLength >= needed && !mod.IsModified;
                 bool fitsOriginalSlot = mod.RomOffset >= 0 && mod.AllocatedSlotLength >= needed;
 
-                if (hasOriginalSlot || fitsOriginalSlot)
+                if (mod.IsFixedAddress)
+                {
+                    // QC F1: [FIXED] (flags 0x10/0x40) modules are absolute-address code/blobs — never relocate one and
+                    // reserve its whole slot so nothing can be placed over it. If an edit makes a fixed module outgrow
+                    // its slot, refuse loudly instead of silently moving it to an arbitrary 0xFF gap (P5Q 0x11 case).
+                    if (mod.RomOffset < 0 || !fitsOriginalSlot)
+                        return BuildResult.Fail(
+                            $"AMIBIOS module 0x{mod.ModuleId:X2} ('{mod.NodeId}') is fixed-address at 0x{mod.RomOffset:X} " +
+                            $"and needs {needed} byte(s) (slot {mod.AllocatedSlotLength}); refusing to relocate a fixed-address module.");
+                    int slotLen = Math.Max(needed, Math.Min(mod.AllocatedSlotLength, _bootBlockOffset - mod.RomOffset));
+                    occupied.Add((mod.RomOffset, mod.RomOffset + slotLen));
+                    if (mod.IsModified)
+                    {
+                        // QC F4: clear only the module's own stock footprint (never its whole slot).
+                        int oldLen = GetStockFootprint(mod);
+                        if (oldLen > 0)
+                            rebuilt.AsSpan(mod.RomOffset, Math.Min(oldLen, _bootBlockOffset - mod.RomOffset)).Fill(0xFF);
+                    }
+                    continue;
+                }
+
+                if (fitsOriginalSlot)
                 {
                     occupied.Add((mod.RomOffset, mod.RomOffset + needed));
                     if (mod.IsModified)
                     {
-                        int clearLen = Math.Min(mod.AllocatedSlotLength, _bootBlockOffset - mod.RomOffset);
-                        rebuilt.AsSpan(mod.RomOffset, clearLen).Fill(0xFF);
+                        // QC F4: clear only the module's own stock footprint, not the whole allocated slot.
+                        int oldLen = GetStockFootprint(mod);
+                        if (oldLen > 0)
+                            rebuilt.AsSpan(mod.RomOffset, Math.Min(oldLen, _bootBlockOffset - mod.RomOffset)).Fill(0xFF);
                     }
                 }
                 else
@@ -769,6 +797,26 @@ public sealed class AmiLegacyImage : IFirmwareImage
         if (!stockPreserved.Passed)
             verification.Errors.Add($"Rebuild region invariant failed: {stockPreserved.Detail}");
 
+        // QC F1: [FIXED] (flags 0x10/0x40) modules must stay at their stock ROM offset — a relink must never move one.
+        var movedFixed = new List<string>();
+        foreach (var orig in _modules.Where(m => m.IsFixedAddress))
+        {
+            var now = workingMods.FirstOrDefault(m => string.Equals(m.NodeId, orig.NodeId, StringComparison.OrdinalIgnoreCase));
+            if (now != null && now.RomOffset != orig.RomOffset)
+                movedFixed.Add($"0x{orig.ModuleId:X2} (0x{orig.RomOffset:X} -> 0x{now.RomOffset:X})");
+        }
+        bool fixedOk = movedFixed.Count == 0;
+        verification.Checks.Add(new VerificationCheck
+        {
+            Name = "FixedModulesImmovable",
+            Passed = fixedOk,
+            Detail = fixedOk
+                ? $"All {_modules.Count(m => m.IsFixedAddress)} fixed-address module(s) kept their stock ROM offset."
+                : $"Fixed-address module(s) moved: {string.Join(", ", movedFixed)}.",
+        });
+        if (!fixedOk)
+            verification.Errors.Add($"Fixed-address module(s) moved: {string.Join(", ", movedFixed)}.");
+
         if (!verification.Passed)
             return new BuildResult
             {
@@ -793,9 +841,9 @@ public sealed class AmiLegacyImage : IFirmwareImage
         bool modelEdits = _setupModel != null && (_setupModel.Has1BEdits || _setupModel.Has21Edits);
         bool layoutChanged = !usedInPlace && _isRealCore8 && _moduleFootprints.Count > 0;
         bool slotRewritten = workingMods.Any(m => m.IsModified);
+        var declaredRanges = new List<LegacyByteRange>();
         if (modelEdits || layoutChanged || slotRewritten)
         {
-            var declaredRanges = new List<LegacyByteRange>();
             if (layoutChanged)
             {
                 // The Core 8.00 selective relink moved at least one module and so rewrote the NextLink/Checksum32
@@ -824,22 +872,50 @@ public sealed class AmiLegacyImage : IFirmwareImage
                 }
             }
             declaredRanges.AddRange(balanceRanges);
+        }
 
+        // QC F3: raw OverwriteBytes patches (BootBlock SPI driver / recalculated $BCS dword) are applied to the 2 MB
+        // working window and then duplicated into BOTH halves of a 4 MB mirrored image. Declare those working-window
+        // bytes (plus the engine-internal BootBlock dwords and checksum balancing) even when no module edit ran; the
+        // mirror pass below then covers the synced copy in the other 2 MB half.
+        if (_isMirrored4Mb)
+        {
+            foreach (var rawOp in rawBytePatches)
+            {
+                if (rawOp.Offset < 0 || rawOp.NewBytes.Length <= 0) continue;
+                declaredRanges.Add(new LegacyByteRange(rawOp.Offset, rawOp.Offset + rawOp.NewBytes.Length));
+            }
+            foreach (int bbOff in allowedBbOffsets)
+                if (bbOff >= 0) declaredRanges.Add(new LegacyByteRange(bbOff, bbOff + 1));
+            declaredRanges.AddRange(balanceRanges);
+        }
+
+        if (declaredRanges.Count > 0)
+        {
             // A 4 MB mirrored AMI8 image is edited in its upper 2 MB working window and then mirrored into both halves:
             // declare the same ranges in the other half too so the post-write verifier covers the synced copy.
             if (_isMirrored4Mb)
             {
-                int mirrorShift = 0x200000;
+                const int mirrorShift = 0x200000;
                 foreach (var r in declaredRanges.ToList())
                 {
                     if (r.Start >= mirrorShift && r.End <= mirrorShift + 0x200000)
+                    {
                         declaredRanges.Add(new LegacyByteRange(r.Start - mirrorShift, r.End - mirrorShift));
-                    else if (r.End + mirrorShift <= RawBytes.Length)
-                        declaredRanges.Add(new LegacyByteRange(r.Start + mirrorShift, r.End + mirrorShift));
+                    }
+                    else
+                    {
+                        if (r.End + mirrorShift <= RawBytes.Length)
+                            declaredRanges.Add(new LegacyByteRange(r.Start + mirrorShift, r.End + mirrorShift));
+                        if (r.Start - mirrorShift >= 0)
+                            declaredRanges.Add(new LegacyByteRange(r.Start - mirrorShift, r.End - mirrorShift));
+                    }
                 }
             }
 
-            int declLimit = _isMirrored4Mb ? Math.Min(RawBytes.Length, _bootBlockOffset + 0x200000) : _bootBlockOffset;
+            // QC F3: for 4 MB mirrored images the declared ranges legitimately span BOTH halves (including the upper
+            // BootBlock 0x3E0000..0x400000); the old +0x200000-clipped limit silently dropped the mirrored ranges.
+            int declLimit = _isMirrored4Mb ? RawBytes.Length : _bootBlockOffset;
             foreach (var range in LegacyRebuildInvariants.MergeRanges(declaredRanges, 0, declLimit))
             {
                 plan.Operations.Add(new PatchOperation
@@ -1269,7 +1345,7 @@ public sealed class AmiLegacyImage : IFirmwareImage
             var visited = new HashSet<int>();
             for (int i = 0; i < 32; i++)
             {
-                if (hdr < blockOff + 0x10 || hdr + 20 > _romBytes.Length || !visited.Add(hdr)) break;
+                if (hdr < blockOff + 0x10 || (long)hdr + 20 > _romBytes.Length || !visited.Add(hdr)) break;
 
                 uint allocCompSize = BinaryPrimitives.ReadUInt32LittleEndian(_romBytes.AsSpan(hdr + 0x00, 4));
                 uint csum32 = BinaryPrimitives.ReadUInt32LittleEndian(_romBytes.AsSpan(hdr + 0x04, 4));
@@ -1338,10 +1414,12 @@ public sealed class AmiLegacyImage : IFirmwareImage
 
                 // The block's own chain is normally a single module terminated by 0xFFFFFFFF; a next link that
                 // stays inside the block is followed, anything else ends this block.
-                if (nextLinkPos == 0xFFFFFFFFu || nextLinkPos < 8 || nextLinkPos > int.MaxValue) break;
-                int nextHdr = (int)nextLinkPos - 8;
-                if (nextHdr <= hdr || nextHdr + 20 > _romBytes.Length) break;
-                hdr = nextHdr;
+                // QC F5: int arithmetic overflowed for nextLinkPos 0x7FFFFFED..0x7FFFFFFF (nextHdr + 20 wrapped
+                // negative, passed the bounds check and later threw in AsSpan(hdr + 0, 4)) — do 64-bit bounds first.
+                if (nextLinkPos == 0xFFFFFFFFu || nextLinkPos < 8 || nextLinkPos > (uint)Math.Max(0, _romBytes.Length - 20)) break;
+                long nextHdrLong = (long)nextLinkPos - 8;
+                if (nextHdrLong <= hdr || nextHdrLong + 20 > _romBytes.Length) break;
+                hdr = (int)nextHdrLong;
             }
         }
 
@@ -1587,6 +1665,9 @@ public sealed class AmiLegacyImage : IFirmwareImage
         error = null;
         return true;
     }
+
+    private static int GetStockFootprint(AmiModuleEntry mod) =>
+        mod.HeaderLength + (mod.OriginalAllocCompSize > 0 ? mod.OriginalAllocCompSize : mod.CompressedSize);
 
     private static int GetOnDiskPayloadLength(AmiModuleEntry mod)
     {

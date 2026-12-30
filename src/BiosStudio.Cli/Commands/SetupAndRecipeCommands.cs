@@ -67,7 +67,7 @@ internal static class SetupAndRecipeCommands
             "set-access" => RunSetupSetAccess(fw, setup, rest, opts),
             "set-default" => RunSetupSetDefault(fw, setup, rest, opts),
             "rename" => RunSetupRename(fw, setup, rest, opts),
-            "export-setupvar" => RunSetupExportVars(setup, rest, opts),
+            "export-setupvar" => RunSetupExportVars(fw.Path, setup, rest, opts),
             "flash-locks" => RunSetupFlashLocks(setup, opts),
             _ => UnknownSubcommand("setup", action, opts),
         };
@@ -137,13 +137,29 @@ internal static class SetupAndRecipeCommands
 
         var paramRecipe = recipe as IParameterizedModRecipe;
         if (paramRecipe == null)
+        {
+            // QC fix 2026-12-30 (F24): a recipe that declares no parameters must not silently accept --param
+            // (the old reflection setter dropped unknown keys and still exited 0).
+            if (parameters.Count > 0)
+                return CliRuntime.Fail(opts, $"Recipe '{recipe.Id}' does not accept parameters (got: {string.Join(", ", parameters.Keys.Select(k => $"'{k}'"))}).", 2);
             ApplyRecipeParameters(recipe, parameters);
+        }
+        else if (parameters.Count > 0 && ValidateRecipeParameters(paramRecipe, parameters) is string paramError)
+        {
+            return CliRuntime.Fail(opts, paramError, 2);
+        }
+
+        // QC fix 2026-12-30 (F23): compute the recipe preview once for preview/apply; apply passes its RiskLevel to the
+        // --yes policy (previously declaredRisk was always Info, so a Warning/Danger recipe lost its declared risk).
+        ModRecipePreview? computedPreview = action is "preview" or "apply"
+            ? (paramRecipe != null
+                ? paramRecipe.Preview(fw.Image, parameters.Count > 0 ? parameters : null)
+                : recipe.Preview(fw.Image))
+            : null;
 
         if (action == "preview")
         {
-            var preview = paramRecipe != null
-                ? paramRecipe.Preview(fw.Image, parameters.Count > 0 ? parameters : null)
-                : recipe.Preview(fw.Image);
+            var preview = computedPreview!;
 
             if (opts.Json)
             {
@@ -194,22 +210,117 @@ internal static class SetupAndRecipeCommands
             var recResult = paramRecipe != null
                 ? paramRecipe.BuildPlan(fw.Image, parameters.Count > 0 ? parameters : null)
                 : recipe.BuildPlan(fw.Image);
+
+            // QC fix 2026-12-30 (F28): "already applied / nothing to change" is returned by recipes as Success=false
+            // with an empty plan (e.g. re-applying the Z490 BCLK unlock to its own output). Map it to a no-op
+            // success (rc 0) like `patch` 0-hit / `ucode` self-swap instead of a failure.
+            if (!recResult.Success && IsNoChangeRecipeResult(recResult))
+                return WriteRecipeNoOp(recipe, recResult, opts);
             if (!recResult.Success)
                 return CliRuntime.Fail(opts, $"Recipe '{recipe.Id}' failed: {recResult.Error ?? recResult.Summary}", 1);
+            if (recResult.Plan.IsEmpty)
+                return WriteRecipeNoOp(recipe, recResult, opts);
+
+            // QC fix 2026-12-30 (F23): BuildPlan warnings are part of the apply output in text mode, and
+            // RuntimeCommands / Warnings are carried in the --json result (they used to be dropped by apply).
+            if (!opts.Json)
+            {
+                foreach (var w in recResult.Warnings) Console.WriteLine($"  [WARN] {w}");
+            }
+            var applyExtra = new
+            {
+                RuntimeCommands = recResult.RuntimeCommands,
+                RecipeWarnings = recResult.Warnings,
+            };
 
             // QC2-006: recipes apply shares the single guarded write path with every other CLI write
             // (protected-region guard → --yes policy → rebuild → post-write verifier → WriteBuildResult).
-            return GuardedApply.Apply(fw, recResult.Plan, positional[1], opts, afterBuild: _ =>
-            {
-                if (!opts.Json && recResult.RuntimeCommands.Count > 0)
+            return GuardedApply.Apply(fw, recResult.Plan, positional[1], opts,
+                declaredRisk: computedPreview?.RiskLevel ?? SecuritySeverity.Info,
+                extraJson: applyExtra,
+                afterBuild: _ =>
                 {
-                    Console.WriteLine("Runtime commands:");
-                    foreach (var c in recResult.RuntimeCommands) Console.WriteLine($"  {c}");
-                }
-            });
+                    if (!opts.Json && recResult.RuntimeCommands.Count > 0)
+                    {
+                        Console.WriteLine("Runtime commands:");
+                        foreach (var c in recResult.RuntimeCommands) Console.WriteLine($"  {c}");
+                    }
+                });
         }
 
         return UnknownSubcommand("recipes", action, opts);
+    }
+
+    /// <summary>
+    /// QC fix 2026-12-30 (F24): rejects unknown --param keys and values outside a declared AllowedValues list so
+    /// typos are refused (exit 2) instead of being silently accepted into appliedParameters.
+    /// </summary>
+    private static string? ValidateRecipeParameters(IParameterizedModRecipe recipe, Dictionary<string, string> parameters)
+    {
+        var declared = recipe.Parameters ?? Array.Empty<ModRecipeParameter>();
+        foreach (var (key, rawValue) in parameters)
+        {
+            var p = declared.FirstOrDefault(d => d.Key.Equals(key, StringComparison.OrdinalIgnoreCase));
+            if (p == null)
+            {
+                string known = declared.Count > 0 ? string.Join(", ", declared.Select(d => d.Key)) : "(none)";
+                return $"unknown parameter '{key}' for recipe '{recipe.Id}' — valid parameters: {known}.";
+            }
+            if (p.AllowedValues is { Count: > 0 } allowed)
+            {
+                string val = (rawValue ?? string.Empty).Trim();
+                if (val.Length == 0 || !allowed.Any(a => a.Equals(val, StringComparison.OrdinalIgnoreCase)))
+                    return $"invalid value '{rawValue}' for parameter '{p.Key}' — allowed: {string.Join(" | ", allowed)}.";
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// QC fix 2026-12-30 (F28): true when a failed recipe result really means "already applied / nothing to change"
+    /// (empty plan + an already/nothing-to-change message) rather than a real error.
+    /// </summary>
+    private static bool IsNoChangeRecipeResult(ModRecipeResult result)
+    {
+        if (result.Success || !result.Plan.IsEmpty) return false;
+        string msg = (result.Error ?? "") + " " + (result.Summary ?? "");
+        if (string.IsNullOrWhiteSpace(msg)) return false;
+        string[] markers =
+        {
+            "nothing to change", "nothing changed", "nothing to do", "no changes",
+            "already unlocked", "already applied", "already carry", "already match",
+            "already visible", "already enabled", "already disabled", "already set",
+            "already has", "already up to date", "was already", "were already",
+        };
+        return markers.Any(m => msg.Contains(m, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>QC fix 2026-12-30 (F28): no-op success document for an already-applied recipe (nothing written).</summary>
+    private static int WriteRecipeNoOp(IModRecipe recipe, ModRecipeResult result, CliGlobalOptions opts)
+    {
+        string msg = !string.IsNullOrWhiteSpace(result.Error)
+            ? result.Error!
+            : (string.IsNullOrWhiteSpace(result.Summary) ? "nothing to change" : result.Summary);
+        if (opts.Json)
+        {
+            CliRuntime.WriteJson(new
+            {
+                Success = true,
+                NoOp = true,
+                RecipeId = recipe.Id,
+                Summary = msg,
+                RuntimeCommands = result.RuntimeCommands,
+                RecipeWarnings = result.Warnings,
+                ExitCode = 0,
+            });
+        }
+        else
+        {
+            Console.WriteLine($"Recipe '{recipe.Id}': {msg} (no changes — nothing written)");
+            foreach (var w in result.Warnings) Console.WriteLine($"  [WARN] {w}");
+            foreach (var c in result.RuntimeCommands) Console.WriteLine($"  {c}");
+        }
+        return 0;
     }
 
     private static int RunSetupList(ISetupModel setup, CliGlobalOptions opts)
@@ -266,6 +377,12 @@ internal static class SetupAndRecipeCommands
     {
         if (rest.Length < 1)
             return CliRuntime.Fail(opts, "Usage: setup <rom> search <query> [--variant <id>]", 1);
+        // QC fix 2026-12-30 (F26): an unknown option in the query slot used to be searched as a literal string (exit 0).
+        if (CliRuntime.IsOptionToken(rest[0]))
+        {
+            return CliRuntime.Fail(opts,
+                $"Unknown option '{rest[0]}' for 'setup search'. Usage: setup <rom> search <query> [--variant <id>]", 2);
+        }
         if (rest.Length > 1)
         {
             return CliRuntime.Fail(opts,
@@ -877,7 +994,7 @@ internal static class SetupAndRecipeCommands
         return plan;
     }
 
-    private static int RunSetupExportVars(ISetupModel setup, string[] rest, CliGlobalOptions opts)
+    private static int RunSetupExportVars(string romPath, ISetupModel setup, string[] rest, CliGlobalOptions opts)
     {
         // BUG-07c fix: accept both positional <outPath> AND --out <outPath> / -o <outPath>; reject stray unknown flags.
         string? outPath = null;
@@ -942,6 +1059,10 @@ internal static class SetupAndRecipeCommands
 
         if (!string.IsNullOrEmpty(outPath))
         {
+            // QC fix 2026-12-30 (F19): this raw text/JSON writer used to overwrite the input ROM in place with no
+            // backup (the last raw writer missed by the F8 output-path guard). Share CheckSafeOutputPath.
+            if (CliRuntime.CheckSafeOutputPath(romPath, outPath, opts) is string pathErr)
+                return CliRuntime.Fail(opts, pathErr, 2);
             string? dir = Path.GetDirectoryName(Path.GetFullPath(outPath));
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             File.WriteAllText(outPath, opts.Json ? System.Text.Json.JsonSerializer.Serialize(entries, CliRuntime.JsonOptions) : sb.ToString());

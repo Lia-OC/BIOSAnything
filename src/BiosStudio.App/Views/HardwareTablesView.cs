@@ -95,6 +95,10 @@ public sealed class HardwareTablesView : UserControl
         _currentUcodePlan = null;
         _currentUcodePlanGen = -1;
         _pendingUcodeReplan = false;
+        // QC F4: a donor plan/apply from the previous ROM may still be awaiting Task.Run; the new session must
+        // not inherit its busy flag / disabled buttons (the stale completion's finally is generation-guarded).
+        _ucodeBusy = false;
+        _bDonorBrowse.Enabled = true;
         _bUcodeApply.Enabled = false;
         _txtDonorPath.Text = "";
         _txtUcodeReport.Text = "Select a donor BIOS/UEFI ROM to plan safe Intel/AMD CPU microcode updates.";
@@ -753,7 +757,9 @@ public sealed class HardwareTablesView : UserControl
             InitialDirectory = DialogDir.Pick(),
         };
         if (dlg.ShowDialog(this) != DialogResult.OK) return;
-        File.WriteAllBytes(dlg.FileName, m.RawBytes);
+        if (!UiSafe.TryRun(this, StatusMessage, "Extract failed: ", "Extract Microcode Error",
+                $"Could not write '{Path.GetFileName(dlg.FileName)}':", () => File.WriteAllBytes(dlg.FileName, m.RawBytes)))
+            return;
         StatusMessage?.Invoke($"Extracted {m.RawBytes.Length:N0} B microcode patch (CPUID 0x{m.PrimaryCpuId:X}, Rev 0x{m.Revision:X}).");
     }
 
@@ -838,12 +844,12 @@ public sealed class HardwareTablesView : UserControl
         }
         finally
         {
-            if (!IsDisposed && !Disposing)
+            if (!IsDisposed && !Disposing && gen == _ucodeGen && ReferenceEquals(_session, session))
             {
                 _ucodeBusy = false;
                 _bDonorBrowse.Enabled = true;
                 // A force-era toggle during a busy run must re-plan with the new setting instead of being dropped.
-                if (gen == _ucodeGen && ReferenceEquals(_session, session) && _pendingUcodeReplan)
+                if (_pendingUcodeReplan)
                 {
                     _pendingUcodeReplan = false;
                     if (!string.IsNullOrEmpty(_txtDonorPath.Text))
@@ -891,18 +897,28 @@ public sealed class HardwareTablesView : UserControl
             if (dlg.ShowDialog(this) != DialogResult.OK) return;
             if (IsDisposed || Disposing || gen != _ucodeGen || !ReferenceEquals(_session, session)) return;
 
-            File.WriteAllBytes(dlg.FileName, res.OutputBytes);
+            if (!UiSafe.TryRun(this, StatusMessage, "Microcode apply failed: ", "Microcode Swap Error",
+                    $"Could not write '{Path.GetFileName(dlg.FileName)}':", () => File.WriteAllBytes(dlg.FileName, res.OutputBytes)))
+                return;
             StatusMessage?.Invoke($"Saved microcode-updated ROM ({res.OutputBytes.Length:N0} B) to {Path.GetFileName(dlg.FileName)}: {res.Summary}");
             MessageBox.Show(this, $"{res.Summary}\n\nWritten to:\n{dlg.FileName}", "Microcode Swap Complete", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
         catch (Exception ex)
         {
             if (!IsDisposed && !Disposing && gen == _ucodeGen && ReferenceEquals(_session, session))
+            {
                 StatusMessage?.Invoke("Microcode apply failed: " + ex.Message);
+                try
+                {
+                    MessageBox.Show(this, "Microcode swap apply failed:" + Environment.NewLine + Environment.NewLine + ex.Message,
+                        "Microcode Swap Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+                catch { /* owner torn down */ }
+            }
         }
         finally
         {
-            if (!IsDisposed && !Disposing)
+            if (!IsDisposed && !Disposing && gen == _ucodeGen && ReferenceEquals(_session, session))
             {
                 _ucodeBusy = false;
                 _bUcodeApply.Enabled = _currentUcodePlan != null && _currentUcodePlanGen == _ucodeGen && !_currentUcodePlan.IsNoOp;
@@ -980,7 +996,9 @@ public sealed class HardwareTablesView : UserControl
             InitialDirectory = DialogDir.Pick(),
         };
         if (dlg.ShowDialog(this) != DialogResult.OK) return;
-        File.WriteAllBytes(dlg.FileName, bytes);
+        if (!UiSafe.TryRun(this, StatusMessage, "Extract failed: ", "Extract Option ROM Error",
+                $"Could not write '{Path.GetFileName(dlg.FileName)}':", () => File.WriteAllBytes(dlg.FileName, bytes)))
+            return;
         StatusMessage?.Invoke($"Extracted Option ROM {o.DisplayId} ({bytes.Length:N0} B) from {item.SourceLocation}.");
     }
 
@@ -1046,7 +1064,9 @@ public sealed class HardwareTablesView : UserControl
             InitialDirectory = DialogDir.Pick(),
         };
         if (dlg.ShowDialog(this) != DialogResult.OK) return;
-        File.WriteAllBytes(dlg.FileName, bytes);
+        if (!UiSafe.TryRun(this, StatusMessage, "Extract failed: ", "Extract ACPI Error",
+                $"Could not write '{Path.GetFileName(dlg.FileName)}':", () => File.WriteAllBytes(dlg.FileName, bytes)))
+            return;
         StatusMessage?.Invoke($"Extracted ACPI '{t.Signature}' ({bytes.Length:N0} B) from {item.SourceLocation}.");
     }
 

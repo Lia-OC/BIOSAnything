@@ -432,7 +432,12 @@ public sealed class PhoenixLegacyImage : IFirmwareImage
             foreach (var mod in workingMods)
             {
                 if (!mod.IsModified) continue;
-                int slot = Math.Min(mod.AllocatedSlotLength, _bootBlockOffset - mod.RomOffset);
+                // QC F4: clear only the module's own stock footprint (HeaderLength + stock CompressedSize), never the
+                // whole AllocatedSlotLength — that slot is the distance to the NEXT module/boundary and can span erased
+                // gaps or unowned firmware blocks that must stay byte-identical.
+                var orig = _modules.FirstOrDefault(o => string.Equals(o.NodeId, mod.NodeId, StringComparison.OrdinalIgnoreCase));
+                int oldFootprint = orig != null ? orig.HeaderLength + orig.CompressedSize : mod.HeaderLength + mod.CompressedData.Length;
+                int slot = Math.Min(oldFootprint, _bootBlockOffset - mod.RomOffset);
                 if (slot <= 0)
                     return BuildResult.Fail($"Phoenix module '{mod.FileName}' at 0x{mod.RomOffset:X} has no editable slot inside the module area.");
                 rebuilt.AsSpan(mod.RomOffset, slot).Fill(0xFF);

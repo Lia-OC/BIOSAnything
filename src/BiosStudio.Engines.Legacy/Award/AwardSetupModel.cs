@@ -35,6 +35,12 @@ public sealed class AwardSetupModel : ISetupModel
     /// <summary>Real `MenuItem` ItemStatus bits: 0x0008 = hidden/disabled, 0x0004 = show-only (read-only).</summary>
     public const ushort RealItemStatusHidden = 0x0008;
     public const ushort RealItemStatusShowOnly = 0x0004;
+    /// <summary>
+    /// QC F9: documented ItemStatus bits accepted by the real `_ITEM.BIN` row walk — 0x0004 show-only, 0x0008 hidden,
+    /// 0x0010 / 0x0020 (row capability flags seen on real Phoenix-Award 6.00PG tables, e.g. 0x0010 / 0x0014 rows).
+    /// Bits outside this mask mark the variable-length tail that follows the 25-byte MenuItem table.
+    /// </summary>
+    public const ushort RealItemStatusKnownMask = 0x003C;
 
     private readonly byte[] _originalTmp;
     private readonly byte[]? _itemBinBuf;
@@ -101,7 +107,9 @@ public sealed class AwardSetupModel : ISetupModel
     public IReadOnlyList<SetupEdit> PendingEdits => _pendingEdits;
     public IReadOnlyList<string> Diagnostics => _diagnostics;
 
-    public bool CanEditDefaults => _allQuestions.Count > 0;
+    // QC F11: real `_ITEM.BIN` 25-byte MenuItem rows only support visibility edits (SetOptimalDefault/SetFailsafeDefault
+    // reject them), so the flag must be false when every decoded question is a real row.
+    public bool CanEditDefaults => _allQuestions.Any(q => q.EngineTag is AwardItemBinding b && !b.IsRealMenuItem);
     public bool CanToggleVisibility => _allQuestions.Count > 0;
     public bool CanRenameStrings => _strings.Count > 0;
     public bool SupportsDualSyncDefaults => false;
@@ -683,10 +691,11 @@ public sealed class AwardSetupModel : ISetupModel
     /// <c>ItemStatus u16, ItemName u16, ChipsetReg u16, ChipsetRegMask u16, CMOSLoc u8, CMOSMask u16, FirstItemString
     /// u16, MinVal u16, MaxVal u16, ItemX u8, ItemY u8, PowerOnDefault u16, SetupDefault u16, HelpString u16</c>.
     /// Only the leading run of well-formed rows is accepted — the walk stops at the first row that breaks the documented
-    /// field invariants (ItemStatus uses only its low bits, ChipsetReg is 0 or a 0xF8xx+ chipset register, MinVal <=
-    /// MaxVal <= 0xFF, CMOSLoc != 0) because the module switches to other (variable-length) record types after its
-    /// first table. Item names / help are `_EN_CODE.BIN` string UIDs whose string base needs a per-build calibration
-    /// that is not available, so the raw UID is shown in the item name (unlock still needs only ItemStatus).
+    /// field invariants (ItemStatus bits within <see cref="RealItemStatusKnownMask"/>, ChipsetReg is 0 or a 0xF8xx+
+    /// chipset register, MinVal &lt;= MaxVal (full u16 range — hidden rows carry MaxVal 0x0FFF), CMOSLoc != 0) because the
+    /// module switches to other (variable-length) record types after its first table. Item names / help are
+    /// `_EN_CODE.BIN` string UIDs whose string base needs a per-build calibration that is not available, so the raw UID is
+    /// shown in the item name (unlock still needs only ItemStatus).
     /// </summary>
     private void ParseRealItemTable(byte[] buf)
     {
@@ -717,10 +726,13 @@ public sealed class AwardSetupModel : ISetupModel
             ushort maxVal = BinaryPrimitives.ReadUInt16LittleEndian(buf.AsSpan(off + 0x0F, 2));
             ushort helpUid = BinaryPrimitives.ReadUInt16LittleEndian(buf.AsSpan(off + 0x17, 2));
 
-            bool plausible = (status & 0xFFF0) == 0
+            // QC F9: accept the documented ItemStatus bits (0x0004/0x0008/0x0010/0x0020) and the full u16 MinVal/MaxVal
+            // range — hidden rows on real 99FXAUD3.10e carry ItemStatus 0x0008 with MaxVal 0x0FFF and rows 9/10 carry
+            // 0x0010/0x0014; the old `(status & 0xFFF0) == 0 && maxVal <= 0xFF` gate stopped at row 9 of 266 and never
+            // decoded/unlocked hidden rows 12–13. Stop only on structural invariants (chipset register / CMOSLoc).
+            bool plausible = (status & ~RealItemStatusKnownMask) == 0
                 && (chipsetReg == 0 || chipsetReg >= 0xF800)
                 && minVal <= maxVal
-                && maxVal <= 0xFF
                 && cmosLoc != 0;
             if (!plausible) break;
 

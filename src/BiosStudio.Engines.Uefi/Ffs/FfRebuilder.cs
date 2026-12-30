@@ -1686,7 +1686,8 @@ public static class FfRebuilder
                         {
                             if (op.Offset < 0 || op.Offset > work.Length)
                                 throw new InvalidOperationException($"Section 0x{secOff:X8} overwrite @0x{op.Offset:X8} out of range.");
-                            bool overflows = op.Offset + op.NewBytes.Length > work.Length;
+                            // Long arithmetic: a crafted huge NewBytes length must not wrap int past the clip guard.
+                            bool overflows = (long)op.Offset + op.NewBytes.Length > work.Length;
                             if (op.PreviousBytes.Length > 0)
                             {
                                 int cmp = Math.Min(op.PreviousBytes.Length, work.Length - op.Offset);

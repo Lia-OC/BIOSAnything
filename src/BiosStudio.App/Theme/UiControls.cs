@@ -19,6 +19,7 @@ public static class UiTip
     private static readonly Dictionary<Form, ToolTip> ByForm = new();
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Control, string> Pending = new();
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Control, object> Subscribed = new();
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Control, object> DisposeHooked = new();
 
     public static void Set(Control c, string? text)
     {
@@ -67,8 +68,39 @@ public static class UiTip
                 };
             }
             tip.SetToolTip(c, text);
+            HookDispose(c);
         }
         catch { /* no message loop yet / control torn down */ }
+    }
+
+    /// <summary>
+    /// ToolTip.SetToolTip keeps a strong entry per control in its internal table and disposing a control does not
+    /// remove it; the per-form ToolTip lives for the whole form lifetime, so every short-lived control that had a
+    /// tooltip (recipe rows/headers, dashboard chips) would otherwise be retained until the form closes (QC F3).
+    /// Detach the control from every live ToolTip once it is disposed.
+    /// </summary>
+    private static void HookDispose(Control c)
+    {
+        try
+        {
+            DisposeHooked.GetValue(c, ctl =>
+            {
+                ctl.Disposed += OnControlDisposed;
+                return new object();
+            });
+        }
+        catch { /* control torn down mid-registration */ }
+    }
+
+    private static void OnControlDisposed(object? sender, EventArgs e)
+    {
+        if (sender is not Control c) return;
+        try
+        {
+            foreach (var tip in ByForm.Values.ToArray())
+                tip.SetToolTip(c, null);
+        }
+        catch { /* tooltip/form already torn down */ }
     }
 }
 

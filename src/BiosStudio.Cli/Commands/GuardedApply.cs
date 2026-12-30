@@ -27,6 +27,10 @@ internal static class GuardedApply
     /// <param name="isPack">True when <paramref name="declaredRisk"/> comes from a patch pack (only affects the policy wording).</param>
     /// <param name="afterBuild">Optional callback run after the rebuild + verify, before the file is written (e.g. runtime commands).</param>
     /// <param name="verifyAfterWrite">Pass false only for engines that apply their own relocations and cannot express their intended ranges as a plan (microcode engines).</param>
+    /// <param name="guardPlan">Optional alternate plan used for the protected-region guard and risk policy when the rebuild plan's
+    /// op geometry is not the byte range the edit consumes (e.g. <c>insert</c>: the rebuild plan anchors InsertNode on the FV base
+    /// while the new file is written into the FV's trailing free space). The rebuild and post-write verifier still use <paramref name="plan"/>.</param>
+    /// <param name="extraJson">Optional object whose properties are appended to the --json result document (e.g. recipe runtime commands).</param>
     public static int Apply(
         LoadedFirmware fw,
         FirmwarePatchPlan plan,
@@ -35,11 +39,13 @@ internal static class GuardedApply
         SecuritySeverity declaredRisk = SecuritySeverity.Info,
         bool isPack = false,
         Action<BuildResult>? afterBuild = null,
-        bool verifyAfterWrite = true)
+        bool verifyAfterWrite = true,
+        FirmwarePatchPlan? guardPlan = null,
+        object? extraJson = null)
     {
         if (fw.Image == null)
             return CliRuntime.Fail(opts, $"No firmware engine recognized '{fw.Path}'.", 1);
-        return ApplyWith(fw, plan, () => fw.Image.Rebuild(plan), outPath, opts, declaredRisk, isPack, afterBuild, verifyAfterWrite);
+        return ApplyWith(fw, plan, () => fw.Image.Rebuild(plan), outPath, opts, declaredRisk, isPack, afterBuild, verifyAfterWrite, guardPlan, extraJson);
     }
 
     /// <summary>
@@ -56,11 +62,13 @@ internal static class GuardedApply
         SecuritySeverity declaredRisk = SecuritySeverity.Info,
         bool isPack = false,
         Action<BuildResult>? afterBuild = null,
-        bool verifyAfterWrite = true)
+        bool verifyAfterWrite = true,
+        FirmwarePatchPlan? guardPlan = null,
+        object? extraJson = null)
     {
         if (fw.Image == null)
             return CliRuntime.Fail(opts, $"No firmware engine recognized '{fw.Path}'.", 1);
-        return ApplyCore(fw, plan, outPath, opts, declaredRisk, isPack, verifyAfterWrite, rebuild, afterBuild);
+        return ApplyCore(fw, plan, outPath, opts, declaredRisk, isPack, verifyAfterWrite, rebuild, afterBuild, guardPlan, extraJson);
     }
 
     /// <summary>
@@ -123,7 +131,9 @@ internal static class GuardedApply
         bool isPack,
         bool verifyAfterWrite,
         Func<BuildResult> rebuild,
-        Action<BuildResult>? afterBuild)
+        Action<BuildResult>? afterBuild,
+        FirmwarePatchPlan? guardPlan = null,
+        object? extraJson = null)
     {
         IFirmwareImage image = fw.Image!;
 
@@ -133,10 +143,14 @@ internal static class GuardedApply
         plan.AllowProtectedRangeOverride |= opts.Force || opts.AllowProtectedRegions;
 
         // ---- 1. Protected-region write guard (deny-by-default) ----
-        SafetyGateResult guard = SafetyWiring.EvaluateGuard(image, fw.Detection, fw.Security, plan);
+        // QC fix 2026-12-30 (F21): callers whose rebuild-plan geometry is not the byte range the edit consumes
+        // (insert writes into the FV trailing free space, not at the FV base) pass an explicit guardPlan.
+        FirmwarePatchPlan policyPlan = guardPlan ?? plan;
+        SafetyGateResult guard = SafetyWiring.EvaluateGuard(image, fw.Detection, fw.Security, policyPlan);
+        // QC fix 2026-12-30 (F22): every non-zero --json path carries exitCode.
         if (guard.IsBlocked && !opts.AllowProtectedRegions)
         {
-            if (opts.Json) CliRuntime.WriteJson(new { Success = false, Error = "protected-region guard blocked the apply", Guard = guard });
+            if (opts.Json) CliRuntime.WriteJson(new { Success = false, Error = "protected-region guard blocked the apply", ExitCode = 2, Guard = guard });
             else SafetyWiring.PrintGuardRefusal(guard, dryRun: false);
             return 2;
         }
@@ -146,7 +160,7 @@ internal static class GuardedApply
             Console.WriteLine(guard.RenderText());
 
         // ---- 2. Risk-confirmation policy (decided after the rebuild, see below) ----
-        RiskConfirmation confirm = BiosRiskPolicy.Evaluate(fw.Security, declaredRisk, plan, guard, fw.Detection.Container.WrapperKind, isPack);
+        RiskConfirmation confirm = BiosRiskPolicy.Evaluate(fw.Security, declaredRisk, policyPlan, guard, fw.Detection.Container.WrapperKind, isPack);
 
         // ---- 3. Rebuild ----
         BuildResult build = rebuild();
@@ -158,7 +172,7 @@ internal static class GuardedApply
 
         if (confirm.Required && !opts.Yes && !noOp)
         {
-            if (opts.Json) CliRuntime.WriteJson(new { Success = false, Error = "risk confirmation required (--yes)", Confirmation = confirm, Guard = guard });
+            if (opts.Json) CliRuntime.WriteJson(new { Success = false, Error = "risk confirmation required (--yes)", ExitCode = 2, Confirmation = confirm, Guard = guard });
             else SafetyWiring.PrintConfirmationRefusal(confirm);
             return 2;
         }
@@ -180,7 +194,7 @@ internal static class GuardedApply
         // ---- 5. Backup + atomic write + exit code ----
         // fw.Path is always the primary input: commands that load a second ROM (e.g. `ucode swap` donor) must never
         // let the backup/rollback copy or the in-place check resolve to the donor image.
-        return CliRuntime.WriteBuildResult(build, outPath, opts, sourcePath: fw.Path, writeReport: writeReport, sourceBytes: fw.OriginalBytes);
+        return CliRuntime.WriteBuildResult(build, outPath, opts, sourcePath: fw.Path, writeReport: writeReport, sourceBytes: fw.OriginalBytes, extraJson: extraJson);
     }
 
     /// <summary>

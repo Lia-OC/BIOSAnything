@@ -332,6 +332,27 @@ public static class CliRuntime
         Console.WriteLine(JsonSerializer.Serialize(payload, JsonOptions));
 
     /// <summary>
+    /// Emits one JSON document for <paramref name="payload"/>, appending the properties of <paramref name="extra"/>
+    /// (e.g. recipe runtime commands / warnings from the apply result) at the end. Keeps --json output a single
+    /// document when a command must add fields to the shared write-result shape.
+    /// </summary>
+    public static void WriteJsonMerged(object payload, object? extra)
+    {
+        if (extra == null)
+        {
+            WriteJson(payload);
+            return;
+        }
+        var node = JsonSerializer.SerializeToNode(payload, JsonOptions)!.AsObject();
+        if (JsonSerializer.SerializeToNode(extra, JsonOptions) is JsonObject extraObj)
+        {
+            foreach (var kv in extraObj)
+                node[kv.Key] = kv.Value?.DeepClone();
+        }
+        Console.WriteLine(node.ToJsonString(JsonOptions));
+    }
+
+    /// <summary>
     /// Emits a single failure document in --json mode ({"success":false,"error":...,"exitCode":N}) or a single
     /// `error: ...` line on stderr in text mode, and returns <paramref name="code"/>. Every refusal / early-return
     /// path must go through this helper so --json mode never produces empty stdout or two concatenated documents.
@@ -450,16 +471,18 @@ public static class CliRuntime
     /// </summary>
     public static byte[]? LastLoadedBytes { get; private set; }
 
-    public static int WriteBuildResult(BuildResult result, string outPath, CliGlobalOptions opts, string? sourcePath = null, WriteReport? writeReport = null, byte[]? sourceBytes = null)
+    public static int WriteBuildResult(BuildResult result, string outPath, CliGlobalOptions opts, string? sourcePath = null, WriteReport? writeReport = null, byte[]? sourceBytes = null, object? extraJson = null)
     {
         if (!result.Success)
         {
             if (opts.Json)
             {
+                // QC fix 2026-12-30 (F22): every non-zero --json document carries exitCode.
                 WriteJson(new
                 {
                     result.Success,
                     result.Error,
+                    ExitCode = 2,
                     result.Summary,
                     result.Warnings,
                     TouchedProtectedRanges = result.TouchedProtectedRanges.Select(r => new { r.Name, r.Offset, r.Length, r.Severity, r.Reason }),
@@ -542,7 +565,8 @@ public static class CliRuntime
 
         if (opts.Json)
         {
-            WriteJson(new
+            int jsonExit = !result.Verification.Passed && !opts.Force ? 3 : 0;
+            WriteJsonMerged(new
             {
                 result.Success,
                 OutputPath = outPath,
@@ -556,7 +580,8 @@ public static class CliRuntime
                 BackupPath = backupPath,
                 BackupError = backupError,
                 WriteReport = writeReport,
-            });
+                ExitCode = jsonExit,
+            }, extraJson);
         }
         else
         {

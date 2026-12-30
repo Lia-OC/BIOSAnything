@@ -2,6 +2,7 @@ using BiosStudio.Core.Abstractions;
 using BiosStudio.Core.Common;
 using BiosStudio.Core.Common.Primitives;
 using BiosStudio.Core.Containers;
+using BiosStudio.Core.Safety;
 
 namespace BiosStudio.Cli.Commands;
 
@@ -354,6 +355,46 @@ internal static class InspectAndSecurityCommands
         var touchedProtected = orig.Security.CheckModifiedRanges(
             diff.Ranges.Select(r => (r.Start, r.Length)));
 
+        // QC fix 2026-12-30 (F20): the legacy SecurityReport protected-range list only holds a couple of hardware
+        // ranges (FIT/ACM); the real write guard is the deny-by-default zone model (Intel FD/ME/GbE, BootBlock FV
+        // core files, NVRAM/FTW, Boot Guard ranges) every write path evaluates. Run that same guard over the diff
+        // plan so a diff inside a Block zone (e.g. an Intel Flash Descriptor header byte) cannot verify as PASS.
+        SafetyGateResult? zoneGuard = null;
+        try
+        {
+            var guardImage = mod.Image ?? orig.Image;
+            if (guardImage != null)
+            {
+                var verifyGuardPlan = GuardedApply.PlanFromDiff(origBytes, modBytes, "verify diff");
+                zoneGuard = SafetyWiring.EvaluateGuard(guardImage, mod.Detection, mod.Security, verifyGuardPlan);
+            }
+        }
+        catch { zoneGuard = null; }
+        IReadOnlyList<SafetyGateHit> blockedZoneHits = zoneGuard?.BlockedHits ?? Array.Empty<SafetyGateHit>();
+        IReadOnlyList<SafetyGateHit> confirmZoneHits = zoneGuard?.ConfirmHits ?? Array.Empty<SafetyGateHit>();
+
+        string protectedDetail;
+        if (touchedProtected.Count == 0 && blockedZoneHits.Count == 0)
+        {
+            protectedDetail = "0 protected ranges modified";
+            if (confirmZoneHits.Count > 0)
+                protectedDetail += $"; {confirmZoneHits.Count} confirm-tier protected-zone hit(s): " +
+                                   string.Join(", ", confirmZoneHits.Select(h => h.Zone.Name).Distinct());
+        }
+        else
+        {
+            var parts = new List<string>();
+            if (blockedZoneHits.Count > 0)
+                parts.Add($"{blockedZoneHits.Count} blocked write-guard zone hit(s): " +
+                          string.Join(", ", blockedZoneHits.Select(h => $"{h.Zone.Name} @ 0x{h.Zone.Offset:X8}..0x{h.Zone.EndOffset:X8}").Distinct()));
+            if (touchedProtected.Count > 0)
+                parts.Add($"{touchedProtected.Count} protected range(s) touched: {string.Join(", ", touchedProtected.Select(p => p.Name))}");
+            if (confirmZoneHits.Count > 0)
+                parts.Add($"{confirmZoneHits.Count} confirm-tier protected-zone hit(s): " +
+                          string.Join(", ", confirmZoneHits.Select(h => h.Zone.Name).Distinct()));
+            protectedDetail = string.Join("; ", parts);
+        }
+
         var checks = new List<VerificationCheck>
         {
             new()
@@ -365,10 +406,8 @@ internal static class InspectAndSecurityCommands
             new()
             {
                 Name = "Protected Range Safety",
-                Passed = touchedProtected.Count == 0,
-                Detail = touchedProtected.Count == 0
-                    ? "0 protected ranges modified"
-                    : $"{touchedProtected.Count} protected range(s) touched: {string.Join(", ", touchedProtected.Select(p => p.Name))}",
+                Passed = touchedProtected.Count == 0 && blockedZoneHits.Count == 0,
+                Detail = protectedDetail,
             },
             BiosStudio.Core.Security.UniversalSecurityAnalyzer.ValidateFitPointers(modBytes, mod.Detection.Container),
         };
@@ -384,19 +423,52 @@ internal static class InspectAndSecurityCommands
             });
         }
 
-        // BUG-06 fix: ACPI regression check vs orig (do not false-fail on stock unpopulated templates like DMAR!)
+        // BUG-06 fix: ACPI regression check vs orig (do not false-fail on stock unpopulated templates like DMAR!).
+        // QC fix 2026-12-30: a stock-unpopulated (checksum-BAD) table that is merely relocated by a layout change
+        // (an FFS file moved → the byte diff covers its new offset) was counted as a regression. Match invalid mod
+        // tables against the stock invalid tables by raw bytes first: byte-identical = same pre-existing template,
+        // unchanged, wherever it now sits. True regressions stay flagged: a valid stock table broken (same offset or
+        // same table identity), a stock-invalid table whose bytes were modified, or any other invalid table touched
+        // by the edit.
         var origAcpi = AcpiTableParser.ScanTables(origBytes);
         var modAcpi = AcpiTableParser.ScanTables(modBytes);
         if (modAcpi.Count > 0)
         {
-            var origValidByOff = origAcpi.Where(t => t.ChecksumValid).ToDictionary(t => t.Offset, t => t.Signature);
+            static byte[] TableBytes(byte[] rom, AcpiTableEntry t)
+            {
+                if (t.Offset < 0 || t.Length <= 0 || t.Offset >= rom.Length) return Array.Empty<byte>();
+                int len = Math.Min(t.Length, rom.Length - t.Offset);
+                return rom.AsSpan(t.Offset, len).ToArray();
+            }
+            static bool SameIdentity(AcpiTableEntry a, AcpiTableEntry b) =>
+                a.Signature.Equals(b.Signature, StringComparison.Ordinal)
+                && a.Length == b.Length
+                && a.OemId.Equals(b.OemId, StringComparison.OrdinalIgnoreCase)
+                && a.OemTableId.Equals(b.OemTableId, StringComparison.OrdinalIgnoreCase);
+
+            var origInvalid = origAcpi.Where(t => !t.ChecksumValid).ToList();
+            var origValid = origAcpi.Where(t => t.ChecksumValid).ToList();
+            var origInvalidBytes = origInvalid.Select(t => TableBytes(origBytes, t)).ToList();
+
             int regressed = 0;
             int preExistingInvalid = 0;
             foreach (var t in modAcpi)
             {
                 if (t.ChecksumValid) continue;
+                byte[] modTable = TableBytes(modBytes, t);
+
+                // Relocated (or in-place) byte-identical copy of a stock-invalid template → pre-existing, not regressed.
+                if (modTable.Length > 0 && origInvalidBytes.Any(b => b.Length == modTable.Length && b.AsSpan().SequenceEqual(modTable)))
+                {
+                    preExistingInvalid++;
+                    continue;
+                }
+
                 bool touchedByEdit = diff.Ranges.Any(r => r.Start < t.Offset + t.Length && r.End > t.Offset);
-                if (origValidByOff.ContainsKey(t.Offset) || touchedByEdit)
+                bool stockValidHere = origValid.Any(o => o.Offset == t.Offset);
+                bool brokeStockValidTable = origValid.Any(o => SameIdentity(o, t));
+                bool modifiedStockInvalid = origInvalid.Any(o => SameIdentity(o, t));
+                if (stockValidHere || brokeStockValidTable || modifiedStockInvalid || touchedByEdit)
                     regressed++;
                 else
                     preExistingInvalid++;
@@ -466,6 +538,7 @@ internal static class InspectAndSecurityCommands
             CliRuntime.WriteJson(new
             {
                 Passed = overallPass,
+                ExitCode = overallPass ? 0 : 2,
                 diff.IsIdentical,
                 diff.BaselineLength,
                 diff.ModifiedLength,

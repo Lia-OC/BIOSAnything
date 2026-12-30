@@ -365,16 +365,44 @@ public sealed class QcFixATests
         Assert.True(names.Any(n => n.Contains("Sibling Option", StringComparison.Ordinal)), "sibling module question missing");
         Assert.True(model.Forms.Count >= 2, $"expected both form sets, got {model.Forms.Count} form(s)");
 
-        // a rename touches the merged blob: the section only receives its own payload (clipped), so the
-        // build must succeed with a warning instead of failing or corrupting the image
-        var q = model.AllQuestions.FirstOrDefault(x => x.Name.Contains("Sibling Option", StringComparison.Ordinal));
-        Assert.NotNull(q);
-        Assert.True(model.RenameString(q!.PromptStringId, "Sib Pick", out string rmsg), rmsg);
-        var built = img.Rebuild(new FirmwarePatchPlan());
+        // QC 2026-12-30 E2: the merged sibling payloads behind the Setup module are read-only. A raw edit in the
+        // sibling region must be rejected outright (it used to be accepted, planned, applied and clipped to a
+        // byte-identical no-op build), and a writable-region edit must produce a plan op carrying only the
+        // writable Setup payload prefix (no overflow / clip warning).
+        int writable = model.GetSetupBlobWritableLength();
+        var blob = model.GetSetupBlobSnapshot();
+        Assert.Equal(model.SetupBlobWritableLength, writable);
+        Assert.True(blob.Length > writable, $"expected merged blob ({blob.Length}) longer than writable payload ({writable})");
+
+        int siblingOff = writable + 8;
+        Assert.False(model.ApplySetupBlobRawEdit(siblingOff, new[] { (byte)(blob[siblingOff] ^ 0xFF) }, "sibling raw edit"),
+            "raw edit inside a read-only merged sibling module must be rejected");
+        Assert.Equal(0, model.PendingEdits.Count);
+        Assert.True(model.BuildPatchPlan().IsEmpty, "rejected sibling edit must not produce a plan op");
+
+        // crossing the writable boundary is rejected as well; a fully writable edit is accepted
+        Assert.False(model.ApplySetupBlobRawEdit(writable - 1, new byte[2], "boundary crossing"));
+        int primaryOff = 10; // PE prefix (0x90 filler before the HII packages), inside the writable Setup payload
+        byte oldPrimary = blob[primaryOff];
+        Assert.True(model.ApplySetupBlobRawEdit(primaryOff, new[] { (byte)(oldPrimary ^ 0xFF) }, "primary raw edit"));
+
+        var plan = model.BuildPatchPlan();
+        var op = plan.Operations.Single(o => o.Kind == PatchOperationKind.OverwriteBytes);
+        Assert.Equal(writable, op.NewBytes.Length, "plan op must carry only the writable Setup payload prefix");
+        Assert.Equal(writable, op.PreviousBytes.Length);
+        Assert.True(op.PreviousBytes.AsSpan().SequenceEqual(blob.AsSpan(0, writable)), "PreviousBytes must be the unedited writable prefix");
+
+        var built = img.Rebuild(plan);
         Assert.True(built.Success, built.Error);
         Assert.True(built.OutputBytes.Length == rom.Length, "image size must be preserved");
-        Assert.True(built.Warnings.Any(w => w.Contains("merged sibling HII modules are read-only", StringComparison.Ordinal)),
-            "expected a read-only sibling warning, got: " + string.Join(" | ", built.Warnings));
+        Assert.False(built.Warnings.Any(w => w.Contains("merged sibling HII modules are read-only", StringComparison.Ordinal)),
+            "no overflow/clip warning expected: " + string.Join(" | ", built.Warnings));
+
+        var img2 = Load(built.OutputBytes);
+        var model2 = img2.UefiSetup!;
+        var blob2 = model2.GetSetupBlobSnapshot();
+        Assert.Equal((byte)(oldPrimary ^ 0xFF), blob2[primaryOff], "writable raw edit did not persist");
+        Assert.True(model2.AllQuestions.Any(x => x.Name.Contains("Sibling Option", StringComparison.Ordinal)), "sibling questions still readable");
     }
 
     // ---- D13: AMD EFS image with AMI markers outside the tiny $BL2 Bios slots ---------------------

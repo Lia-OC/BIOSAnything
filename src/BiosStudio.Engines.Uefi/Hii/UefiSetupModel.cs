@@ -37,6 +37,10 @@ public sealed class UefiSetupModel : ISetupModel
     private readonly List<string> _diagnostics = new();
     private readonly Stack<Action> _undoStack = new();
 
+    // QC 2026-12-30 E1: one UefiSetupModel can be shared across threads (UefiFirmwareImage caches Setup with a
+    // thread-safe Lazy). Every mutator and every blob-state reader/planner serialises on this lock.
+    private readonly object _sync = new();
+
     private readonly BlobDoc _setupDoc;
     private readonly BlobDoc? _setupDataDoc;
     private readonly BlobDoc? _amitseDoc;
@@ -56,6 +60,12 @@ public sealed class UefiSetupModel : ISetupModel
     public string SourceDescription { get; }
     public int SetupSectionOffset { get; }
     public int SetupBlobOffset { get; }
+    /// <summary>
+    /// QC 2026-12-30 E2: length of the leading writable prefix of the Setup blob. Equals the Setup section payload
+    /// length; on images where <c>AmiAptioAdapter.MergeSiblingHiiModules</c> appended read-only sibling HII module
+    /// payloads behind it, the merged tail is beyond this length and cannot be written back.
+    /// </summary>
+    public int SetupBlobWritableLength { get; }
     public InnerPayloadCtx? InnerPayload { get; }
     public int SetupDataSectionOffset { get; }
     public int SetupDataBlobOffset { get; }
@@ -98,7 +108,11 @@ public sealed class UefiSetupModel : ISetupModel
     public IReadOnlyList<SetupForm> Forms => _forms;
     public IReadOnlyList<SetupQuestion> AllQuestions => _allQuestions;
     public IReadOnlyList<SetupSuppression> Suppressions => _suppressions;
-    public IReadOnlyList<SetupEdit> PendingEdits => _pendingEdits;
+    /// <summary>Snapshot copy of the pending-edit list (safe to enumerate while another thread edits).</summary>
+    public IReadOnlyList<SetupEdit> PendingEdits
+    {
+        get { lock (_sync) return _pendingEdits.ToArray(); }
+    }
     public IReadOnlyList<string> Diagnostics => _diagnostics;
 
     public bool CanEditDefaults => true;
@@ -121,7 +135,8 @@ public sealed class UefiSetupModel : ISetupModel
         byte[]? amitseBytes = null,
         int amitseSectionOffset = -1,
         int amitseBlobOffset = -1,
-        List<NvramDefaultRecord>? nvramDefaults = null)
+        List<NvramDefaultRecord>? nvramDefaults = null,
+        int setupBlobWritableLength = -1)
     {
         Family = family;
         SourceDescription = sourceDescription;
@@ -134,6 +149,9 @@ public sealed class UefiSetupModel : ISetupModel
         AmitseBlobOffset = amitseBlobOffset;
 
         _setupDoc = new BlobDoc(setupBlob, "Setup IFR", setupSectionOffset, setupBlobOffset);
+        // Writable extent is the Setup section payload (default: whole blob); never larger than the blob itself.
+        int writableLen = setupBlobWritableLength < 0 ? setupBlob.Length : Math.Min(setupBlobWritableLength, setupBlob.Length);
+        SetupBlobWritableLength = Math.Max(0, writableLen);
         if (setupDataBytes != null)
             _setupDataDoc = new BlobDoc(setupDataBytes, "SetupData (FE612B72)", setupDataSectionOffset, setupDataBlobOffset);
         if (amitseBytes != null)
@@ -684,6 +702,11 @@ public sealed class UefiSetupModel : ISetupModel
 
     private bool SetDefaultCore(SetupQuestion question, long newValue, bool isFailsafe, out string message)
     {
+        lock (_sync) return SetDefaultCoreLocked(question, newValue, isFailsafe, out message);
+    }
+
+    private bool SetDefaultCoreLocked(SetupQuestion question, long newValue, bool isFailsafe, out string message)
+    {
         if (question.EngineTag is not BQ bq) { message = "Question has no UEFI backing record."; return false; }
 
         bool wroteAny = false;
@@ -703,7 +726,7 @@ public sealed class UefiSetupModel : ISetupModel
                     if (opt.FlagsOff < 0) continue;
                     byte cur = _setupDoc.Work[opt.FlagsOff];
                     byte next = opt.Value == newValue ? (byte)(cur | flagBit) : (byte)(cur & ~flagBit);
-                    if (next != cur && _setupDoc.Apply(opt.FlagsOff, new[] { next }, $"IFR OneOfOption {(isFailsafe ? "Failsafe" : "Optimal")} default '{question.Name}'={newValue}"))
+                    if (next != cur && ApplySetupEdit(opt.FlagsOff, new[] { next }, $"IFR OneOfOption {(isFailsafe ? "Failsafe" : "Optimal")} default '{question.Name}'={newValue}"))
                     {
                         opt.Flags = next;
                         wroteAny = true;
@@ -718,7 +741,7 @@ public sealed class UefiSetupModel : ISetupModel
             byte flagBit = isFailsafe ? (byte)0x02 : (byte)0x01;
             byte cur = _setupDoc.Work[bq.FlagsOff];
             byte next = newValue != 0 ? (byte)(cur | flagBit) : (byte)(cur & ~flagBit);
-            if (next != cur && _setupDoc.Apply(bq.FlagsOff, new[] { next }, $"IFR CheckBox {(isFailsafe ? "Failsafe" : "Optimal")} default '{question.Name}'={newValue}"))
+            if (next != cur && ApplySetupEdit(bq.FlagsOff, new[] { next }, $"IFR CheckBox {(isFailsafe ? "Failsafe" : "Optimal")} default '{question.Name}'={newValue}"))
             {
                 bq.Flags = next;
                 wroteAny = true;
@@ -733,7 +756,7 @@ public sealed class UefiSetupModel : ISetupModel
         {
             byte[] encoded = HexUtil.WriteLE(defOp.ValSize, (ulong)newValue);
             long? prev = defOp.Value;
-            if (_setupDoc.Apply(defOp.ValOff, encoded, $"IFR Default(0x{targetDefId:X4}) '{question.Name}'={newValue}"))
+            if (ApplySetupEdit(defOp.ValOff, encoded, $"IFR Default(0x{targetDefId:X4}) '{question.Name}'={newValue}"))
             {
                 defOp.Value = newValue;
                 wroteAny = true;
@@ -925,6 +948,11 @@ public sealed class UefiSetupModel : ISetupModel
 
     public bool SetAccessLevel(SetupQuestion question, SetupAccessLevel level, out string message)
     {
+        lock (_sync) return SetAccessLevelLocked(question, level, out message);
+    }
+
+    private bool SetAccessLevelLocked(SetupQuestion question, SetupAccessLevel level, out string message)
+    {
         if (question.EngineTag is not BQ bq) { message = "Question has no UEFI backing record."; return false; }
         if (_setupDataDoc == null || bq.FpMatch < 0)
         {
@@ -986,9 +1014,20 @@ public sealed class UefiSetupModel : ISetupModel
 
     public bool SetSuppressionActive(SetupSuppression suppression, bool active, out string message)
     {
+        lock (_sync) return SetSuppressionActiveLocked(suppression, active, out message);
+    }
+
+    private bool SetSuppressionActiveLocked(SetupSuppression suppression, bool active, out string message)
+    {
         if (suppression.EngineTag is not BSupp bs) { message = "Invalid suppression reference."; return false; }
         if (!bs.CanSplice) { message = $"Suppression S{bs.Index} is an empty shell and cannot be spliced."; return false; }
         if (bs.Suppressed == active) { message = $"Suppression S{bs.Index} is already {(active ? "active" : "unlocked")}."; return false; }
+        // QC 2026-12-30 E2: a scope inside a read-only merged sibling HII module cannot be spliced back into the section.
+        if (!RangeInWritable(bs.Start, 2) || !RangeInWritable(bs.End, 2))
+        {
+            message = $"Suppression S{bs.Index} (0x{bs.Start:X}..0x{bs.End:X}) lies in a read-only merged sibling HII module and cannot be spliced.";
+            return false;
+        }
 
         bool prev = bs.Suppressed;
         bs.Suppressed = active;
@@ -1030,6 +1069,11 @@ public sealed class UefiSetupModel : ISetupModel
 
     public bool RenameString(ushort stringId, string newText, out string message)
     {
+        lock (_sync) return RenameStringLocked(stringId, newText, out message);
+    }
+
+    private bool RenameStringLocked(ushort stringId, string newText, out string message)
+    {
         StringPackageRec? targetPkg = null;
         foreach (var sp in StringPackages)
             if (sp.Language.StartsWith("en", StringComparison.OrdinalIgnoreCase) && sp.Locs.ContainsKey(stringId))
@@ -1048,7 +1092,14 @@ public sealed class UefiSetupModel : ISetupModel
             return false;
         }
 
-        if (!_setupDoc.Apply(plan.Off, plan.Bytes, $"Rename str 0x{stringId:X4}: '{plan.OldText}' -> '{plan.NewDisplay}'"))
+        // QC 2026-12-30 E2: strings inside a read-only merged sibling HII module have no write-back target.
+        if (!RangeInWritable(plan.Off, plan.Bytes.Length))
+        {
+            message = $"String 0x{stringId:X4} lives in a read-only merged sibling HII module (beyond the {SetupBlobWritableLength:N0}-byte Setup section payload) and cannot be renamed.";
+            return false;
+        }
+
+        if (!ApplySetupEdit(plan.Off, plan.Bytes, $"Rename str 0x{stringId:X4}: '{plan.OldText}' -> '{plan.NewDisplay}'"))
         {
             message = "String text unchanged.";
             return false;
@@ -1102,13 +1153,18 @@ public sealed class UefiSetupModel : ISetupModel
     /// </summary>
     public int FlipIfrTrueOperators(out int suppressIf, out int grayOutIf, out int disableIf)
     {
+        lock (_sync) return FlipIfrTrueOperatorsLocked(out suppressIf, out grayOutIf, out disableIf);
+    }
+
+    private int FlipIfrTrueOperatorsLocked(out int suppressIf, out int grayOutIf, out int disableIf)
+    {
         suppressIf = grayOutIf = disableIf = 0;
         var scopes = Browser.FindLiteralTrueControlScopes();
         int applied = 0;
         foreach (var (i, op) in scopes)
         {
             string tag = op == 0x0A ? "SuppressIf" : op == 0x19 ? "GrayOutIf" : "DisableIf";
-            if (!_setupDoc.Apply(i + 2, new byte[] { 0x47 }, $"IFR {tag} True->False @0x{i:X4} (0x46 -> 0x47)")) continue;
+            if (!ApplySetupEdit(i + 2, new byte[] { 0x47 }, $"IFR {tag} True->False @0x{i:X4} (0x46 -> 0x47)")) continue;
             applied++;
             if (op == 0x0A) suppressIf++; else if (op == 0x19) grayOutIf++; else disableIf++;
         }
@@ -1134,35 +1190,72 @@ public sealed class UefiSetupModel : ISetupModel
     }
 
     /// <summary>Read-only snapshot of the loaded Setup HII blob (IFR opcode stream + embedded PE32/data).</summary>
-    public byte[] GetSetupBlobSnapshot() => (byte[])_setupDoc.Work.Clone();
+    public byte[] GetSetupBlobSnapshot()
+    {
+        lock (_sync) return (byte[])_setupDoc.Work.Clone();
+    }
+
+    /// <summary>
+    /// QC 2026-12-30 E2: writable prefix length of the Setup blob (the Setup section payload). Bytes at or beyond
+    /// this offset belong to read-only merged sibling HII modules and are rejected by <see cref="ApplySetupBlobRawEdit"/>.
+    /// </summary>
+    public int GetSetupBlobWritableLength() => SetupBlobWritableLength;
 
     /// <summary>
     /// Raw same-size byte overwrite inside the Setup HII blob (IFR condition operand, PE32 immediate, ...).
     /// Recorded as a pending edit exactly like the typed setters so <see cref="BuildPatchPlan"/> rewrites the blob.
+    /// Only the writable Setup section payload (<see cref="SetupBlobWritableLength"/>) can be edited; offsets in the
+    /// read-only merged sibling HII region return false.
     /// </summary>
     public bool ApplySetupBlobRawEdit(int offset, byte[] newBytes, string description)
     {
-        if (newBytes == null || newBytes.Length == 0) return false;
-        if (offset < 0 || offset + newBytes.Length > _setupDoc.Work.Length) return false;
-        if (_setupDoc.Work.AsSpan(offset, newBytes.Length).SequenceEqual(newBytes)) return false;
-        if (!_setupDoc.Apply(offset, newBytes, description)) return false;
-        _pendingEdits.Add(new SetupEdit
+        lock (_sync)
         {
-            TargetId = "SetupBlob",
-            PropertyName = "Raw",
-            OldValue = Convert.ToHexString(_setupDoc.Edits[^1].Previous),
-            NewValue = Convert.ToHexString(newBytes),
-            Description = description,
-        });
-        _undoStack.Push(() =>
-        {
-            _setupDoc.Undo();
-            if (_pendingEdits.Count > 0) _pendingEdits.RemoveAt(_pendingEdits.Count - 1);
-        });
-        return true;
+            if (newBytes == null || newBytes.Length == 0) return false;
+            // Subtract instead of adding so a large offset/length cannot wrap int and slip past the guard (QC E3).
+            int limit = SetupBlobWritableLength;
+            if (newBytes.Length > limit || offset < 0 || offset > limit - newBytes.Length) return false;
+            if (_setupDoc.Work.AsSpan(offset, newBytes.Length).SequenceEqual(newBytes)) return false;
+            if (!_setupDoc.Apply(offset, newBytes, description)) return false;
+            _pendingEdits.Add(new SetupEdit
+            {
+                TargetId = "SetupBlob",
+                PropertyName = "Raw",
+                OldValue = Convert.ToHexString(_setupDoc.Edits[^1].Previous),
+                NewValue = Convert.ToHexString(newBytes),
+                Description = description,
+            });
+            _undoStack.Push(() =>
+            {
+                _setupDoc.Undo();
+                if (_pendingEdits.Count > 0) _pendingEdits.RemoveAt(_pendingEdits.Count - 1);
+            });
+            return true;
+        }
+    }
+
+    /// <summary>True when [offset, offset+length) lies inside the writable Setup section payload.</summary>
+    private bool RangeInWritable(int offset, int length)
+    {
+        int limit = SetupBlobWritableLength;
+        return offset >= 0 && length >= 0 && length <= limit && offset <= limit - length;
+    }
+
+    /// <summary>
+    /// Applies an edit to the Setup IFR blob only when it lies inside the writable section payload (QC 2026-12-30 E2).
+    /// </summary>
+    private bool ApplySetupEdit(int offset, ReadOnlySpan<byte> newBytes, string description)
+    {
+        if (!RangeInWritable(offset, newBytes.Length)) return false;
+        return _setupDoc.Apply(offset, newBytes, description);
     }
 
     public bool SetMenuEntryFormId(SetupMenuEntry entry, ushort newFormId, out string message)
+    {
+        lock (_sync) return SetMenuEntryFormIdLocked(entry, newFormId, out message);
+    }
+
+    private bool SetMenuEntryFormIdLocked(SetupMenuEntry entry, ushort newFormId, out string message)
     {
         if (!entry.CanWriteFormId)
         {
@@ -1208,17 +1301,23 @@ public sealed class UefiSetupModel : ISetupModel
 
     public bool UndoLastEdit()
     {
-        if (_undoStack.Count == 0) return false;
-        _undoStack.Pop().Invoke();
-        return true;
+        lock (_sync)
+        {
+            if (_undoStack.Count == 0) return false;
+            _undoStack.Pop().Invoke();
+            return true;
+        }
     }
 
     /// <summary>Discards every pending Setup edit (used after a verified ROM save commits them).</summary>
     public void ClearPendingEdits()
     {
-        while (_undoStack.Count > 0)
-            _undoStack.Pop().Invoke();
-        _pendingEdits.Clear();
+        lock (_sync)
+        {
+            while (_undoStack.Count > 0)
+                _undoStack.Pop().Invoke();
+            _pendingEdits.Clear();
+        }
     }
 
     public string? ExportRuntimeCommand(SetupQuestion question, long targetValue)
@@ -1294,10 +1393,13 @@ public sealed class UefiSetupModel : ISetupModel
     /// <summary>
     /// Scans the loaded AMITSE (B1DA0ADF) buffer for Visible/All and Blocked top-level menu lists.
     /// </summary>
-    public List<AmitseMenuListEntry> ScanAmitseMenuLists() =>
-        _amitseDoc != null
-            ? AmitseMenuEditor.ScanAmitseMenuLists(_amitseDoc.Work, _forms)
-            : new List<AmitseMenuListEntry>();
+    public List<AmitseMenuListEntry> ScanAmitseMenuLists()
+    {
+        lock (_sync)
+            return _amitseDoc != null
+                ? AmitseMenuEditor.ScanAmitseMenuLists(_amitseDoc.Work, _forms)
+                : new List<AmitseMenuListEntry>();
+    }
 
     /// <summary>
     /// Finds a suppressed/dead Subtitle span (&gt;= 17 B) and constructs a zero-shift <c>EFI_IFR_REF</c>
@@ -1307,8 +1409,22 @@ public sealed class UefiSetupModel : ISetupModel
         ushort targetFormId,
         ushort promptStringId,
         ushort helpStringId = 0,
-        ushort questionId = 0x2F00) =>
-        AmitseMenuEditor.TryBuildDeadSubtitleRefPatch(_setupDoc.Work, FormPackages, targetFormId, promptStringId, helpStringId, questionId);
+        ushort questionId = 0x2F00)
+    {
+        lock (_sync)
+        {
+            var patch = AmitseMenuEditor.TryBuildDeadSubtitleRefPatch(_setupDoc.Work, FormPackages, targetFormId, promptStringId, helpStringId, questionId);
+            // QC 2026-12-30 E2: never plan a patch that would target the read-only merged sibling HII region.
+            if (patch != null && !RangeInWritable(patch.StartOffset, patch.ByteLength)) return null;
+            return patch;
+        }
+    }
+
+    private static byte[] WritablePrefix(byte[] source, int writable)
+    {
+        if (writable >= source.Length) return (byte[])source.Clone();
+        return source.AsSpan(0, writable).ToArray();
+    }
 
     /// <summary>
     /// Compiles all pending Setup IFR, String, Suppression, SetupData, AMITSE, and NVRAM Dual-Sync edits
@@ -1316,13 +1432,34 @@ public sealed class UefiSetupModel : ISetupModel
     /// </summary>
     public FirmwarePatchPlan BuildPatchPlan()
     {
+        lock (_sync) return BuildPatchPlanLocked();
+    }
+
+    private FirmwarePatchPlan BuildPatchPlanLocked()
+    {
         var plan = new FirmwarePatchPlan();
         int seq = 0;
+        int writableLen = SetupBlobWritableLength;
 
         // 1. Setup IFR + Strings + Suppression splices (including double-compressed InnerPayloadCtx!)
         var splices = BrowserModel.DeriveSplices(Browser);
         if (_setupDoc.IsDirty || splices.Count > 0)
         {
+            // QC 2026-12-30 E2: every Setup-blob edit must land inside the writable section payload; the merged
+            // read-only sibling HII region is never written back (silently clipping it produced no-op "PASS" builds).
+            foreach (var e in _setupDoc.Edits)
+            {
+                if (!RangeInWritable(e.Offset, e.NewBytes.Length))
+                    throw new InvalidOperationException(
+                        $"Setup blob edit @0x{e.Offset:X} ({e.NewBytes.Length} B, '{e.Description}') lies beyond the writable Setup section payload ({writableLen:N0} B; merged sibling HII modules are read-only).");
+            }
+            foreach (var sp in splices)
+            {
+                if (!RangeInWritable(sp.Off, sp.Next.Length) || !RangeInWritable(sp.Off, sp.Prev.Length))
+                    throw new InvalidOperationException(
+                        $"Setup suppression splice @0x{sp.Off:X} ('{sp.Desc}') lies beyond the writable Setup section payload ({writableLen:N0} B; merged sibling HII modules are read-only).");
+            }
+
             if (InnerPayload != null)
             {
                 plan.Operations.Add(new PatchOperation
@@ -1349,8 +1486,10 @@ public sealed class UefiSetupModel : ISetupModel
                         Kind = PatchOperationKind.OverwriteBytes,
                         TargetSectionOffset = SetupSectionOffset,
                         Offset = SetupBlobOffset,
-                        PreviousBytes = (byte[])_setupDoc.Original.Clone(),
-                        NewBytes = (byte[])_setupDoc.Work.Clone(),
+                        // Slice to the writable extent: on merged-sibling images the tail is read-only and must not
+                        // be sent as part of the write-back payload.
+                        PreviousBytes = WritablePrefix(_setupDoc.Original, writableLen),
+                        NewBytes = WritablePrefix(_setupDoc.Work, writableLen),
                         Description = $"Setup IFR/String edits ({_setupDoc.Edits.Count})",
                         Sequence = ++seq,
                     });

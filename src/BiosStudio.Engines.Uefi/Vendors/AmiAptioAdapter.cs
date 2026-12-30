@@ -18,6 +18,7 @@ public static class AmiAptioAdapter
         byte[]? setupBlob = null;
         int setupSecOff = -1;
         int setupBlobOff = 0;
+        int setupWritableLen = -1; // QC 2026-12-30 E2: writable prefix of the Setup blob (section payload length)
         InnerPayloadCtx? innerCtx = null;
         string sourceDesc = "";
 
@@ -159,6 +160,9 @@ public static class AmiAptioAdapter
                     setupBlob = merged;
                     setupSecOff = sec.Off;
                     setupBlobOff = 0;
+                    // Only the Setup module's own decoded payload is writable; the merged sibling HII payloads
+                    // (appended behind it) are read-only views for form/question discovery.
+                    setupWritableLen = dec.Length;
                     sourceDesc = $"AMI Setup {outerFile.Guid} container sec 0x{sec.Off:X8} ({sec.Codec})"
                                + (sibCount > 0 ? $" + {sibCount} sibling HII module(s) merged (read-only)" : "");
                 }
@@ -318,7 +322,8 @@ public static class AmiAptioAdapter
             amitseBytes,
             amitseSecOff,
             amitseBlobOff,
-            nvram);
+            nvram,
+            setupWritableLen);
     }
 
     /// <summary>
@@ -327,8 +332,10 @@ public static class AmiAptioAdapter
     /// Merge the decoded payloads of the sibling HII FFS files of the same FV behind it so the model sees
     /// the whole menu tree — the same form packages a container-class board (ROG Dominus, X299) exposes when
     /// the whole FV sits inside one decoded section.
-    /// The siblings are read-only: writes go back into the Setup module's own section only, and FfRebuilder
-    /// refuses any blob written where its PreviousBytes do not match the section payload.
+    /// The siblings are read-only: writes go back into the Setup module's own section only. The model records the
+    /// writable prefix length (<see cref="UefiSetupModel.SetupBlobWritableLength"/>) = the Setup payload length;
+    /// raw/typed edits and splices beyond it are rejected, so a baked offset into a sibling module can never be
+    /// silently clipped into a no-op build.
     /// </summary>
     private static (byte[] Blob, int Siblings) MergeSiblingHiiModules(FfVolume vol, FfFile setupFile, byte[] setupPayload, FfWalker walker)
     {

@@ -36,36 +36,52 @@ public sealed class LzmaCodec : ICompressionCodec
             if (options?.ExpectedUncompressedSize is not int expectedSize || expectedSize < 0)
                 return CodecResult.Fail(Id, "Raw (unframed) LZMA1 decode requires ExpectedUncompressedSize.");
 
+            if ((ulong)expectedSize > MaxUncompressedSize)
+                return CodecResult.Fail(Id, $"Declared LZMA uncompressed size {expectedSize:N0} B exceeds the {MaxUncompressedSize >> 20} MB sanity limit (hostile or corrupt header).");
+
             if (expectedSize == 0)
                 return CodecResult.Ok(Array.Empty<byte>(), Id, 0);
 
-            byte props = options.LzmaProps ?? 0x5D; // lc=3, lp=0, pb=2
-            if (props >= 225)
-                return CodecResult.Fail(Id, $"Invalid LZMA props byte 0x{props:X2}.");
-
-            uint dicSize = options.DictionarySize ?? 0x1000000u;
-            if (dicSize < 4096) dicSize = 4096;
-
-            int lc = props % 9;
-            int lp = (props / 9) % 5;
-            int pb = props / 45;
-
-            byte[] padded = new byte[input.Length + 20];
-            input.CopyTo(padded);
-
-            var dec = new LzmaDecoder(lc, lp, pb, dicSize);
-            dec.Init();
-            byte[] dest = new byte[expectedSize];
-            SRes res = dec.DecodeToBuf(dest, 0, expectedSize, padded, 0, input.Length,
-                ELzmaFinishMode.Any, out ELzmaStatus status, out int destUsed, out int srcUsed);
-
-            if (res != SRes.Ok)
-                return CodecResult.Fail(Id, $"Raw LZMA1 decode failed ({res}, status {status}, out {destUsed}/{expectedSize}).");
-
-            byte[] outBytes = destUsed == expectedSize ? dest : dest.AsSpan(0, destUsed).ToArray();
-            var warnings = destUsed != expectedSize ? new[] { $"LZMA1 decoded {destUsed} of {expectedSize} bytes (status {status})." } : null;
-            return CodecResult.Ok(outBytes, Id, srcUsed, warnings);
+            try
+            {
+                return DecodeRaw(input, options, expectedSize);
+            }
+            catch (Exception ex) when (ex is OverflowException or OutOfMemoryException or ArgumentOutOfRangeException or IndexOutOfRangeException)
+            {
+                // Malformed/short inputs must surface as a decode failure, never as an exception escaping Decode().
+                return CodecResult.Fail(Id, $"Raw LZMA1 decode aborted: {ex.Message}");
+            }
         }
+    }
+
+    private CodecResult DecodeRaw(ReadOnlySpan<byte> input, CodecOptions options, int expectedSize)
+    {
+        byte props = options.LzmaProps ?? 0x5D; // lc=3, lp=0, pb=2
+        if (props >= 225)
+            return CodecResult.Fail(Id, $"Invalid LZMA props byte 0x{props:X2}.");
+
+        uint dicSize = options.DictionarySize ?? 0x1000000u;
+        if (dicSize < 4096) dicSize = 4096;
+
+        int lc = props % 9;
+        int lp = (props / 9) % 5;
+        int pb = props / 45;
+
+        byte[] padded = new byte[input.Length + 20];
+        input.CopyTo(padded);
+
+        var dec = new LzmaDecoder(lc, lp, pb, dicSize);
+        dec.Init();
+        byte[] dest = new byte[expectedSize];
+        SRes res = dec.DecodeToBuf(dest, 0, expectedSize, padded, 0, input.Length,
+            ELzmaFinishMode.Any, out ELzmaStatus status, out int destUsed, out int srcUsed);
+
+        if (res != SRes.Ok)
+            return CodecResult.Fail(Id, $"Raw LZMA1 decode failed ({res}, status {status}, out {destUsed}/{expectedSize}).");
+
+        byte[] outBytes = destUsed == expectedSize ? dest : dest.AsSpan(0, destUsed).ToArray();
+        var warnings = destUsed != expectedSize ? new[] { $"LZMA1 decoded {destUsed} of {expectedSize} bytes (status {status})." } : null;
+        return CodecResult.Ok(outBytes, Id, srcUsed, warnings);
     }
 
     public CodecResult Encode(ReadOnlySpan<byte> input, CodecOptions? options = null)

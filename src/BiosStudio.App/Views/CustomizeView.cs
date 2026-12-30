@@ -130,6 +130,15 @@ public sealed class CustomizeView : UserControl
         // Invalidate any in-flight preview recompute for the previous session.
         _recGen++;
         _themeGen++;
+        // QC F4: a recipe/image/theme task from the previous session keeps running in the background; its stale
+        // completion is discarded by the generation guards, so the busy flags and action buttons must not stay
+        // stuck on the new session until that old task happens to finish.
+        _imgBusy = false;
+        _recBusy = false;
+        _themeBusy = false;
+        _bImgApply.Enabled = true;
+        _bRecApply.Enabled = true;
+        _bThemeApply.Enabled = true;
         // Detach (and dispose owned) preview bitmaps before releasing their backing caches so a
         // pane can never paint a disposed bitmap after rebinding.
         ReleasePreviewImages();
@@ -738,7 +747,9 @@ public sealed class CustomizeView : UserControl
             InitialDirectory = DialogDir.Pick(),
         };
         if (dlg.ShowDialog(this) != DialogResult.OK) return;
-        byte[] data = File.ReadAllBytes(dlg.FileName);
+        if (!UiSafe.TryRun(this, StatusMessage, "Load replacement failed: ", "Load Replacement Error",
+                $"Could not read '{Path.GetFileName(dlg.FileName)}':", () => File.ReadAllBytes(dlg.FileName), out byte[] data))
+            return;
         _imgCandidates[s.Index] = (data, dlg.FileName);
         ShowSelectedImageSlot();
         StatusMessage?.Invoke($"Loaded replacement '{Path.GetFileName(dlg.FileName)}' ({data.Length:N0} B) for slot #{s.Index}.");
@@ -765,7 +776,9 @@ public sealed class CustomizeView : UserControl
             InitialDirectory = DialogDir.Pick(),
         };
         if (dlg.ShowDialog(this) != DialogResult.OK) return;
-        File.WriteAllBytes(dlg.FileName, s.OriginalImageBytes);
+        if (!UiSafe.TryRun(this, StatusMessage, "Export slot failed: ", "Export Slot Error",
+                $"Could not write '{Path.GetFileName(dlg.FileName)}':", () => File.WriteAllBytes(dlg.FileName, s.OriginalImageBytes)))
+            return;
         StatusMessage?.Invoke($"Exported slot #{s.Index} ({s.OriginalImageBytes.Length:N0} B).");
     }
 
@@ -829,8 +842,13 @@ public sealed class CustomizeView : UserControl
         }
         finally
         {
-            _imgBusy = false;
-            if (!IsDisposed && !Disposing) _bImgApply.Enabled = true;
+            // Only the task that still owns the view may reset busy state; after a Bind the new session's flags
+            // were reset by Bind and a stale completion must not clobber a newer operation (QC F4).
+            if (IsCurrentSession(session, gen))
+            {
+                _imgBusy = false;
+                if (!IsDisposed && !Disposing) _bImgApply.Enabled = true;
+            }
         }
     }
 
@@ -941,8 +959,11 @@ public sealed class CustomizeView : UserControl
         }
         finally
         {
-            _recBusy = false;
-            if (!IsDisposed && !Disposing) _bRecApply.Enabled = true;
+            if (IsCurrentSession(session, gen))
+            {
+                _recBusy = false;
+                if (!IsDisposed && !Disposing) _bRecApply.Enabled = true;
+            }
         }
     }
 
@@ -1196,7 +1217,7 @@ public sealed class CustomizeView : UserControl
             }
             finally
             {
-                if (!IsDisposed && !Disposing)
+                if (IsCurrentSession(session, gen))
                 {
                     _themeBusy = false;
                     _bThemeApply.Enabled = true;

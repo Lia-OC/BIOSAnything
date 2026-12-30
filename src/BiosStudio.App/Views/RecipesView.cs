@@ -302,6 +302,20 @@ public sealed class RecipesView : UserControl
         _paramMemory.Clear();
         _dryBuildGen++;
         _dryBuildRunning = false;
+        // QC F4: a preview/apply/patch-preview/scan task left over from the previous ROM must not leave the new
+        // session's busy flags stuck true and its actions disabled until that stale task finishes. Every stale
+        // completion is already discarded by its generation guard (gen != _actionGen), and those finally blocks
+        // now only reset state when their generation still matches.
+        _recipeBusy = false;
+        _patchBusy = false;
+        _bPreview.Enabled = false;
+        _bApply.Enabled = false;
+        _bPatchPreview.Enabled = true;
+        _bPatchApply.Enabled = false;
+        _bScanTables.Enabled = true;
+        _bDiffRom.Enabled = session != null;
+        _bCopyLocks.Enabled = false;
+        UseWaitCursor = false;
         _pbBusy.Visible = false;
         _searchTimer.Stop();
         _bMirror4Mb.Enabled = session != null && session.Image.RawBytes.Length == 2 * 1024 * 1024;
@@ -1785,10 +1799,10 @@ public sealed class RecipesView : UserControl
 
         try
         {
-            var preview = await Task.Run(() =>
+            var preview = await Task.Run(() => session.RunExclusive(() =>
                 recipe is IParameterizedModRecipe pr && currentParams != null
                     ? pr.Preview(img, currentParams)
-                    : recipe.Preview(img));
+                    : recipe.Preview(img)));
             if (IsDisposed || Disposing || gen != _actionGen || !ReferenceEquals(_session, session)) return;
             session.RememberRecipeParameters(recipe.Id, currentParams);
 
@@ -1837,7 +1851,10 @@ public sealed class RecipesView : UserControl
         }
         finally
         {
-            if (!IsDisposed && !Disposing) SetRecipeBusy(false);
+            // QC F4: a stale preview task (from a session that has since been rebound) must not clear the new
+            // session's busy flag — Bind already reset it.
+            if (!IsDisposed && !Disposing && gen == _actionGen && ReferenceEquals(_session, session))
+                SetRecipeBusy(false);
         }
     }
 
@@ -1871,7 +1888,7 @@ public sealed class RecipesView : UserControl
         return sb.ToString();
     }
 
-    private async void ApplyRecipeAsync()
+    private void ApplyRecipeAsync()
     {
         if (_recipeBusy || _session == null || _selectedRecipe == null || !CanApplySelectedRecipe()) return;
         SyncRecipeParams();
@@ -1889,7 +1906,11 @@ public sealed class RecipesView : UserControl
         ModRecipeResult res;
         try
         {
-            (freshPreview, res) = await Task.Run(() =>
+            // QC F2: Preview + BuildPlan run synchronously on the UI thread inside the session gate. They are
+            // short, and staging Setup edits must stay atomic with the rollback/dialog decision below — no other
+            // UI Setup edit (or dry build) can interleave between BuildPlan, the apply dialog and
+            // RollbackSetupEdits, which previously could pop a user edit staged in the meantime.
+            (freshPreview, res) = session.RunExclusive(() =>
             {
                 ModRecipePreview? pv = recipe is IParameterizedModRecipe prp && currentParams != null
                     ? prp.Preview(img, currentParams)
@@ -1902,7 +1923,7 @@ public sealed class RecipesView : UserControl
         }
         catch (Exception ex)
         {
-            RollbackSetupEdits(img, setupEditsBefore);
+            session.RunExclusive(() => RollbackSetupEdits(img, setupEditsBefore));
             if (!IsDisposed && !Disposing && gen == _actionGen && ReferenceEquals(_session, session))
             {
                 _lblDetailStatus.Text = "Apply failed";
@@ -1919,14 +1940,14 @@ public sealed class RecipesView : UserControl
 
         if (IsDisposed || Disposing || gen != _actionGen || !ReferenceEquals(_session, session))
         {
-            RollbackSetupEdits(img, setupEditsBefore);
+            session.RunExclusive(() => RollbackSetupEdits(img, setupEditsBefore));
             if (!IsDisposed && !Disposing) SetRecipeBusy(false);
             return;
         }
 
         if (!res.Success)
         {
-            RollbackSetupEdits(img, setupEditsBefore);
+            session.RunExclusive(() => RollbackSetupEdits(img, setupEditsBefore));
             SetOutputHeader("Apply failed", "");
             _lblDetailStatus.Text = "Apply failed — nothing queued";
             _lblDetailStatus.Visible = true;
@@ -2005,7 +2026,7 @@ public sealed class RecipesView : UserControl
         if (IsDisposed || Disposing) return;
         if (gen != _actionGen || !ReferenceEquals(_session, session))
         {
-            RollbackSetupEdits(img, setupEditsBefore);
+            session.RunExclusive(() => RollbackSetupEdits(img, setupEditsBefore));
             if (!IsDisposed && !Disposing) SetRecipeBusy(false);
             return;
         }
@@ -2013,7 +2034,7 @@ public sealed class RecipesView : UserControl
         if (!confirmed)
         {
             // Cancel: drop the Setup pending edits BuildPlan staged so the session is exactly as it was.
-            RollbackSetupEdits(img, setupEditsBefore);
+            session.RunExclusive(() => RollbackSetupEdits(img, setupEditsBefore));
             _lblDetailStatus.Text = "Apply cancelled — nothing queued";
             _lblDetailStatus.Visible = true;
             _lblPreviewSummary.Text = $"Apply cancelled for '{recipe.Name}' — nothing was queued.";
@@ -2615,7 +2636,7 @@ public sealed class RecipesView : UserControl
         }
         finally
         {
-            if (!IsDisposed && !Disposing)
+            if (!IsDisposed && !Disposing && gen == _actionGen && ReferenceEquals(_session, session))
             {
                 _patchBusy = false;
                 _bPatchPreview.Enabled = true;
@@ -2861,7 +2882,7 @@ public sealed class RecipesView : UserControl
         }
         finally
         {
-            if (!IsDisposed && !Disposing)
+            if (!IsDisposed && !Disposing && gen == _actionGen && ReferenceEquals(_session, session))
                 _bScanTables.Enabled = true;
         }
     }
@@ -2946,7 +2967,7 @@ public sealed class RecipesView : UserControl
         }
         finally
         {
-            if (!IsDisposed && !Disposing)
+            if (!IsDisposed && !Disposing && gen == _actionGen && ReferenceEquals(_session, session))
                 _bDiffRom.Enabled = true;
         }
     }

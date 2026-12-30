@@ -267,19 +267,19 @@ public sealed class CorePlatformTests
         BinaryCursor.WriteU16LE(rom, fitOff + 12, 0x0100);
         rom[fitOff + 14] = 0x80; // Type=0x00, C_V=1
 
-        // Entry 1: Type 0x02 Startup ACM
+        // Entry 1: Type 0x02 Startup ACM (Size is in 16-byte paragraphs: 0x400 * 16 = 0x4000 B)
         BinaryCursor.WriteU64LE(rom, fitOff + 16, ToPhys(acmOff));
-        BinaryCursor.WriteU24LE(rom, fitOff + 24, 0x4000);
+        BinaryCursor.WriteU24LE(rom, fitOff + 24, 0x400);
         rom[fitOff + 30] = 0x02;
 
-        // Entry 2: Type 0x0B Key Manifest
+        // Entry 2: Type 0x0B Key Manifest (0x40 * 16 = 0x400 B)
         BinaryCursor.WriteU64LE(rom, fitOff + 32, ToPhys(kmOff));
-        BinaryCursor.WriteU24LE(rom, fitOff + 40, 0x400);
+        BinaryCursor.WriteU24LE(rom, fitOff + 40, 0x40);
         rom[fitOff + 46] = 0x0B;
 
-        // Entry 3: Type 0x0C Boot Policy Manifest
+        // Entry 3: Type 0x0C Boot Policy Manifest (0x20 * 16 = 0x200 B)
         BinaryCursor.WriteU64LE(rom, fitOff + 48, ToPhys(bpmOff));
-        BinaryCursor.WriteU24LE(rom, fitOff + 56, 0x200);
+        BinaryCursor.WriteU24LE(rom, fitOff + 56, 0x20);
         rom[fitOff + 62] = 0x0C;
 
         // Compute FIT 8-bit zero-sum checksum at fitOff + 15

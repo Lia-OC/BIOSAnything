@@ -533,11 +533,19 @@ public sealed class SafetyGateTests
             Assert.True(File.Exists(backup), "backup-on-write (default ON) must create <out>.orig.bak");
             Assert.SequenceEqual<byte>(rom, File.ReadAllBytes(backup), "backup must be the pristine input ROM");
 
-            // 4) `verify` integrates the same FFS/FV checksum self-check and passes on the guarded output.
+            // 4) `verify` integrates the same FFS/FV checksum self-check. The patched byte lies inside the BootBlock
+            //    SECURITY_CORE core file (a Block write-guard zone), so the zone-aware Protected Range Safety check
+            //    reports it (QC fix 2026-12-30 F20) while the checksum checks on the guarded output still pass.
+            var (vSameCode, vSameOut, vSameErr) = InvokeCli("verify", romPath, romPath);
+            Assert.True(vSameCode == 0, $"verify of identical image failed: {vSameErr} {vSameOut}");
+            Assert.Contains("FFS file checksums", vSameOut);
+            Assert.Contains("FV header checksums", vSameOut);
             var (vCode, vOut, vErr) = InvokeCli("verify", romPath, outPath);
-            Assert.Equal(0, vCode, $"verify failed: {vErr} {vOut}");
-            Assert.Contains("FFS file checksums", vOut);
-            Assert.Contains("FV header checksums", vOut);
+            Assert.Equal(2, vCode, $"verify must flag the BootBlock core-file diff (F20): {vErr} {vOut}");
+            Assert.Contains("[PASS] FFS file checksums", vOut);
+            Assert.Contains("[PASS] FV header checksums", vOut);
+            Assert.Contains("[FAIL] Protected Range Safety", vOut);
+            Assert.Contains("SECURITY_CORE", vOut);
         }
         finally
         {

@@ -14,6 +14,8 @@ public sealed class PhoenixLzintCodec : ICompressionCodec
     public const int ShortMatchMaxLen = 5;
     public const int LongMatchMinLen = 3;
     public const int LongMatchMaxLen = 256;
+    /// <summary>Sanity cap for a declared LZINT output size; protects against header-declared multi-gigabyte allocations.</summary>
+    public const int MaxOutputSize = 64 * 1024 * 1024;
 
     public CodecId Id => CodecId.PhoenixLzint;
     public string Name => "Phoenix LZINT (phnxdeco)";
@@ -22,11 +24,29 @@ public sealed class PhoenixLzintCodec : ICompressionCodec
 
     public CodecResult Decode(ReadOnlySpan<byte> input, CodecOptions? options = null)
     {
+        try
+        {
+            return DecodeCore(input, options);
+        }
+        catch (Exception ex) when (ex is OutOfMemoryException or OverflowException or ArgumentOutOfRangeException or IndexOutOfRangeException)
+        {
+            return CodecResult.Fail(Id, $"{Name}: decode failed: {ex.Message}");
+        }
+    }
+
+    private CodecResult DecodeCore(ReadOnlySpan<byte> input, CodecOptions? options)
+    {
         if (input.Length < 2)
             return CodecResult.Fail(Id, "Phoenix LZINT input too short.");
 
         int? expected = options?.ExpectedUncompressedSize;
-        var output = expected.HasValue ? new List<byte>(expected.Value) : new List<byte>(Math.Max(256, input.Length * 2));
+        if (expected is int expSize && (expSize < 0 || expSize > MaxOutputSize))
+            return CodecResult.Fail(Id, $"{Name}: declared output size {expSize} B exceeds the {MaxOutputSize >> 20} MB sanity limit.");
+
+        // Cap pre-allocation: never reserve the full ROM-declared size up front (the loops bound output anyway).
+        var output = expected.HasValue
+            ? new List<byte>(Math.Min(expected.Value, 1 << 20))
+            : new List<byte>(Math.Max(256, Math.Min(input.Length, 512 * 1024) * 2));
 
         int srcPos = 0;
         uint bitBuf = 0;

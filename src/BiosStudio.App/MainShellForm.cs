@@ -1065,7 +1065,16 @@ public sealed class MainShellForm : Form
         else if (e.KeyCode == Keys.F1) { e.Handled = true; e.SuppressKeyPress = true; ShowShortcutsDialog(); }
         else if (e.Control && e.KeyCode == Keys.O) { e.Handled = true; e.SuppressKeyPress = true; OpenRomDialog(); }
         else if (e.Control && e.KeyCode == Keys.S) { e.Handled = true; e.SuppressKeyPress = true; OpenSaveDialog(); }
-        else if (e.Control && e.KeyCode == Keys.Z) { e.Handled = true; e.SuppressKeyPress = true; UndoLast(); }
+        else if (e.Control && e.KeyCode == Keys.Z)
+        {
+            // QC F1: KeyPreview routes Ctrl+Z here before the focused text field can run its native undo.
+            // When an editable text control has focus, let it handle Ctrl+Z itself instead of silently undoing
+            // the last queued firmware edit while the user only meant to undo their typing.
+            if (IsEditableTextFocus(FocusedControl())) return;
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+            UndoLast();
+        }
         else if (e.Control && e.Shift && e.KeyCode == Keys.F)
         {
             e.Handled = true;
@@ -1080,6 +1089,24 @@ public sealed class MainShellForm : Form
             SwitchTab(e.KeyCode - Keys.D1);
         }
     }
+
+    /// <summary>Innermost focused control on this form (walks container-control active chains, e.g. a view's TextBox).</summary>
+    private Control? FocusedControl()
+    {
+        Control? c = ActiveControl;
+        while (c is ContainerControl cc && cc.ActiveControl != null && !ReferenceEquals(cc.ActiveControl, c))
+            c = cc.ActiveControl;
+        return c;
+    }
+
+    /// <summary>True when <paramref name="c"/> is a text field with its own native undo (Ctrl+Z) handling.</summary>
+    private static bool IsEditableTextFocus(Control? c) =>
+        c switch
+        {
+            TextBoxBase tb => !tb.ReadOnly,
+            ComboBox cb => cb.DropDownStyle != ComboBoxStyle.DropDownList,
+            _ => false,
+        };
 
     private void ShowShortcutsDialog()
     {
